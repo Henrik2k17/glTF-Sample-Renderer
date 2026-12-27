@@ -7,7 +7,8 @@ import { FrameProfiler } from "../Renderer/frame_profiler.js";
 import { gltfMaterial } from "../gltf/material.js";
 import { addAnimatedMsfsMaterialExtensions } from "../gltf/msfs_material.js";
 import { gltfLoader } from "../ResourceLoader/loader.js";
-import { exportGlb } from "../Renderer/gltf_exporter.js";
+import { GlbExporter } from "../Renderer/gltf_exporter.js";
+import { PainterGlbExporter } from "../Renderer/painter_exporter.js";
 import { getMsfsEmissiveMultiplier } from "../gltf/msfs.js";
 
 /**
@@ -88,10 +89,35 @@ class GltfView {
      * @param {(animationIndex) => object} [options.animationExtras] Extras of an exported animation.
      * @returns {Promise<{blob: Blob, warnings: string[]}>}
      */
-    async exportGlb(
-        state,
-        { maxTextureSize = 0, onProgress = undefined, animationExtras = undefined } = {}
-    ) {
+    async exportGlb(state, options = {}) {
+        return await new GlbExporter(state.gltf, this.exportOptions(state, options)).export();
+    }
+
+    /**
+     * Writes what the state shows as a GLB for Substance 3D Painter (see
+     * Renderer/painter_exporter.js): one texture set per material, meshes in the pose shown.
+     * @param {GltfState} state
+     * @param {object} [options]
+     * @param {number} [options.maxTextureSize] Largest texture side (0: the most Painter supports).
+     * @param {({done, total}) => void} [options.onProgress] Called per written texture.
+     * @returns {Promise<{blob: Blob, warnings: string[]}>}
+     */
+    async exportPainterGlb(state, options = {}) {
+        const exporter = new PainterGlbExporter(state.gltf, this.exportOptions(state, options));
+        return await exporter.export();
+    }
+
+    /**
+     * What exportPainterGlb would export.
+     * @param {GltfState} state
+     * @returns {{textureSets: number, triangles: number}}
+     */
+    summarizePainterGlb(state) {
+        return new PainterGlbExporter(state.gltf, this.exportOptions(state)).summarize();
+    }
+
+    /** Options of a GlbExporter for what the state shows. */
+    exportOptions(state, { maxTextureSize = 0, onProgress, animationExtras } = {}) {
         const gltf = state.gltf;
         const sceneIndex = state.sceneIndex ?? 0;
         const params = state.renderingParameters;
@@ -99,18 +125,18 @@ class GltfView {
             gltf.scenes[sceneIndex].gatherNodes(gltf, params.enabledExtensions).nodes
         );
         this.textureReader ??= new TextureReader(this.renderer.webGl);
-        return await exportGlb(gltf, {
+        return {
             sceneIndex,
             shownNodes,
             isPrimitiveShown: (primitive) => !this.renderer.isHiddenPrimitive(state, primitive),
-            readTexture: (textureIndex, maxSize, normalMap) =>
-                this.textureReader.read(gltf, textureIndex, maxSize, normalMap),
+            readTexture: (textureIndex, maxSize, conversion) =>
+                this.textureReader.read(gltf, textureIndex, maxSize, conversion),
             maxTextureSize,
             // ASOBO_material_emissive day / night multiplier, as shown
             emissiveStrength: (material) => getMsfsEmissiveMultiplier(material, params),
             onProgress,
             animationExtras
-        });
+        };
     }
 
     /**

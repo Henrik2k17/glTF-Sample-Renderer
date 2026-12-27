@@ -228,7 +228,7 @@ class GlbExporter {
      * @param {Set<object>} options.shownNodes Nodes to export with their meshes (others are
      *   left out, unless a skin needs them as joints).
      * @param {(primitive) => boolean} options.isPrimitiveShown
-     * @param {(textureIndex, maxSize, normalMap) => {width, height, pixels} | undefined} options.readTexture
+     * @param {(textureIndex, maxSize, conversion) => {width, height, pixels} | undefined} options.readTexture
      * @param {number} [options.maxTextureSize] Largest exported texture side (0: as loaded).
      * @param {(material) => number} [options.emissiveStrength] Extra emissive factor per material.
      * @param {(animationIndex) => object} [options.animationExtras] Extras of an exported animation.
@@ -259,10 +259,10 @@ class GlbExporter {
         this.materialMap = new Map();
         this.meshMap = new Map();
         this.skinMap = new Map();
-        this.textureMap = new Map(); // `${texture}:${normalMap}:${clamp}` -> exported texture
-        this.imageMap = new Map(); // `${texture}:${normalMap}` -> exported image
+        this.textureMap = new Map(); // `${texture}:${conversion}:${clamp}` -> exported texture
+        this.imageMap = new Map(); // `${texture}:${conversion}` -> exported image
         this.samplerMap = new Map();
-        this.pendingImages = []; // { index, textureIndex, normalMap }
+        this.pendingImages = []; // { index, textureIndex, conversion }
         this.warnings = [];
     }
 
@@ -559,9 +559,16 @@ class GlbExporter {
         return index;
     }
 
-    materialJson(material) {
-        const json = { name: material.name };
-        const normalMap = material.defines.includes("NORMAL_MAP_DIRECTX 1") ? "directx" : "opengl";
+    /** Conversion of the material's normal maps (see TextureReader.read). */
+    normalMapConversion(material) {
+        return material.defines.includes("NORMAL_MAP_DIRECTX 1") ? "directx" : "opengl";
+    }
+
+    /**
+     * @returns {(info, conversion) => object | undefined} Writes a texture of the material and
+     *   returns its texture info JSON, with the material's MSFS UV options applied.
+     */
+    materialTextureWriter(material) {
         // ASOBO_material_UV_options: one transform of UV0 for all its textures
         const uvOptions = material.msfs?.uvOptions;
         const uv0Transform =
@@ -575,8 +582,13 @@ class GlbExporter {
                       )
                   );
         const clamped = getMsfsClampedTextures(material);
-        const texture = (info, normal = false) =>
-            this.textureInfoJson(info, normal ? normalMap : undefined, uv0Transform, clamped);
+        return (info, conversion) => this.textureInfoJson(info, conversion, uv0Transform, clamped);
+    }
+
+    materialJson(material) {
+        const json = { name: material.name };
+        const normalMap = this.normalMapConversion(material);
+        const texture = this.materialTextureWriter(material);
 
         const pbr = material.pbrMetallicRoughness;
         if (material.type !== "SG") {
@@ -588,7 +600,7 @@ class GlbExporter {
                 metallicRoughnessTexture: texture(pbr.metallicRoughnessTexture)
             };
         }
-        json.normalTexture = texture(material.normalTexture, true);
+        json.normalTexture = texture(material.normalTexture, normalMap);
         json.occlusionTexture = texture(material.occlusionTexture);
         json.emissiveTexture = texture(material.emissiveTexture);
         json.emissiveFactor = restValue(material, "emissiveFactor");
@@ -617,7 +629,10 @@ class GlbExporter {
                 }
                 const value = restValue(extension, key);
                 if (key.endsWith("Texture")) {
-                    out[key] = texture(value, key === "clearcoatNormalTexture");
+                    out[key] = texture(
+                        value,
+                        key === "clearcoatNormalTexture" ? normalMap : undefined
+                    );
                 } else if (
                     ["number", "boolean", "string"].includes(typeof value) ||
                     Array.isArray(value)
@@ -648,12 +663,12 @@ class GlbExporter {
     }
 
     /** Texture info JSON (index remapped, MSFS UV0 transform folded in), undefined if not readable. */
-    textureInfoJson(info, normalMap, uv0Transform, clamped) {
+    textureInfoJson(info, conversion, uv0Transform, clamped) {
         if (info === undefined || info.index === undefined) {
             return undefined;
         }
         const clamp = clamped?.textures.has(info) ? clamped : undefined;
-        const index = this.writeTexture(info.index, normalMap, clamp);
+        const index = this.writeTexture(info.index, conversion, clamp);
         if (index === undefined) {
             return undefined;
         }
@@ -664,7 +679,7 @@ class GlbExporter {
             json.texCoord = texCoord;
         }
         if (info instanceof gltfTextureInfo) {
-            if (normalMap !== undefined) {
+            if (conversion === "opengl" || conversion === "directx") {
                 json.scale = restValue(info, "scale");
             } else if (restValue(info, "strength") !== 1) {
                 json.strength = restValue(info, "strength");
@@ -686,8 +701,9 @@ class GlbExporter {
         return json;
     }
 
-    writeTexture(textureIndex, normalMap, clamp) {
-        const key = `${textureIndex}:${normalMap}:${clamp?.clampU}:${clamp?.clampV}`;
+    /** @param {string} [conversion] How readImage converts the pixels, e.g. a normal map's convention. */
+    writeTexture(textureIndex, conversion, clamp) {
+        const key = `${textureIndex}:${conversion}:${clamp?.clampU}:${clamp?.clampV}`;
         if (this.textureMap.has(key)) {
             return this.textureMap.get(key);
         }
@@ -695,7 +711,7 @@ class GlbExporter {
         const image = this.gltf.images[texture?.source];
         let index = undefined;
         if (image?.image !== undefined) {
-            const imageKey = `${textureIndex}:${normalMap}`;
+            const imageKey = `${textureIndex}:${conversion}`;
             if (!this.imageMap.has(imageKey)) {
                 // without the image extensions (MSFS: x.png.dds, x.png.ktx2)
                 const name = (
@@ -704,14 +720,14 @@ class GlbExporter {
                     `texture${textureIndex}`
                 ).replace(/(\.(png|jpe?g|webp|dds|ktx2|tga|tiff?))+$/i, "");
                 this.json.images.push({
-                    name: normalMap === "directx" ? `${name}_opengl` : name,
+                    name: conversion === "directx" ? `${name}_opengl` : name,
                     mimeType: "image/png"
                 });
                 this.imageMap.set(imageKey, this.json.images.length - 1);
                 this.pendingImages.push({
                     index: this.json.images.length - 1,
                     textureIndex,
-                    normalMap
+                    conversion
                 });
             }
             const json = { source: this.imageMap.get(imageKey) };
@@ -744,15 +760,20 @@ class GlbExporter {
         return this.samplerMap.get(key);
     }
 
+    /** A texture's pixels as they are stored in the export, undefined if not readable. */
+    readImage(textureIndex, maxSize, conversion) {
+        return this.options.readTexture(textureIndex, maxSize, conversion);
+    }
+
     /** Reads the textures back from the GPU and stores them as PNG; unreadable ones are left out. */
     async writeImages() {
         const total = this.pendingImages.length;
         const maxSize = this.options.maxTextureSize > 0 ? this.options.maxTextureSize : Infinity;
         const failed = new Set();
         for (let done = 0; done < total; done++) {
-            const { index, textureIndex, normalMap } = this.pendingImages[done];
+            const { index, textureIndex, conversion } = this.pendingImages[done];
             this.options.onProgress?.({ done, total });
-            const result = this.options.readTexture(textureIndex, maxSize, normalMap);
+            const result = this.readImage(textureIndex, maxSize, conversion);
             if (result === undefined) {
                 failed.add(index);
                 continue;
@@ -847,9 +868,13 @@ class GlbExporter {
     }
 }
 
-/** See GlbExporter. @returns {Promise<{blob: Blob, warnings: string[]}>} */
-async function exportGlb(gltf, options) {
-    return await new GlbExporter(gltf, options).export();
-}
-
-export { exportGlb, encodePng };
+export {
+    encodePng,
+    GlbExporter,
+    readAccessor,
+    restValue,
+    minMax,
+    ARRAY_BUFFER,
+    ELEMENT_ARRAY_BUFFER,
+    FLOAT
+};
