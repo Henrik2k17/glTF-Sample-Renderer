@@ -874,7 +874,9 @@ export {
     readAccessor,
     restValue,
     minMax,
+    fromTextureTransform,
     ARRAY_BUFFER,
     ELEMENT_ARRAY_BUFFER,
-    FLOAT
+    FLOAT,
+    CLAMP_TO_EDGE
 };

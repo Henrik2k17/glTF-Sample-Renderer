@@ -100,17 +100,23 @@ class GltfView {
      * @param {object} [options]
      * @param {number} [options.maxTextureSize] Largest texture side (0: the most Painter supports).
      * @param {({done, total}) => void} [options.onProgress] Called per written texture.
+     * @param {{name: string, tiles: {udim: number, material: string}[]}[]} [options.udims]
+     *   Materials to combine into UDIM texture sets, by their name in summarizePainterGlb.
      * @returns {Promise<{blob: Blob, warnings: string[]}>}
      */
     async exportPainterGlb(state, options = {}) {
-        const exporter = new PainterGlbExporter(state.gltf, this.exportOptions(state, options));
+        const exporter = new PainterGlbExporter(state.gltf, {
+            ...this.exportOptions(state, options),
+            udims: options.udims
+        });
         return await exporter.export();
     }
 
     /**
      * What exportPainterGlb would export.
      * @param {GltfState} state
-     * @returns {{textureSets: number, triangles: number}}
+     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[]}[]}}
+     *   One texture set per material; only materials of the same kind can share a UDIM.
      */
     summarizePainterGlb(state) {
         return new PainterGlbExporter(state.gltf, this.exportOptions(state)).summarize();

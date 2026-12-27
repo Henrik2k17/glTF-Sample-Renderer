@@ -1,4 +1,4 @@
-import { mat3, mat4, vec3 } from "gl-matrix";
+import { mat3, mat4, vec2, vec3 } from "gl-matrix";
 import {
     GlbExporter,
     readAccessor,
@@ -6,8 +6,11 @@ import {
     minMax,
     ARRAY_BUFFER,
     ELEMENT_ARRAY_BUFFER,
-    FLOAT
+    FLOAT,
+    CLAMP_TO_EDGE,
+    fromTextureTransform
 } from "./gltf_exporter.js";
+import { moveToUVTile, triangleList, udimToTile } from "./uv_tiles.js";
 
 // GLB for Substance 3D Painter, whose importer (checked with 12.2) makes a texture set per
 // material and fills it with the material's textures. It differs from the Blender export where
@@ -21,19 +24,37 @@ import {
 // - A geometry decal can blend its colour and its normals separately (e.g. rivets that only add
 //   normals): the factors are written as extras for the Painter plugin's decal shader.
 // - Compiled MSFS packages store occlusion as a square root in the comp map's red channel.
+// - Several materials can become the tiles of one UDIM texture set. glTF can't describe that, so
+//   the UDIM's material carries the original ones as extras for the Painter plugin.
 // Texture sets are identified by name: identical materials (packages repeat them per model) are
 // merged and the other names made unique, in characters Painter keeps.
 
 /** Largest texture side Painter works with. */
 const MaxPainterTextureSize = 4096;
 
-const VertexAttributes = ["POSITION", "NORMAL", "TANGENT", "TEXCOORD_0"];
+const AttributeComponents = { POSITION: 3, NORMAL: 3, TANGENT: 4, TEXCOORD_0: 2 };
+const VertexAttributes = Object.keys(AttributeComponents);
+const UNSIGNED_INT = 5125;
 const TriangleModes = [4, 5, 6]; // triangles, strip, fan
 
 function encodeSRGB(value) {
     const c = Math.min(Math.max(value, 0), 1);
     const encoded = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
     return Number(encoded.toFixed(6)); // exactly 1 for white: other factors add an effect in Painter
+}
+
+/** How an exported material is blended, as shown to the user (see summarize). */
+function materialKind({ alphaMode, alphaCutoff, extras }) {
+    if (alphaMode === "MASK") {
+        return `cut-out at ${alphaCutoff}`;
+    }
+    if (alphaMode !== "BLEND") {
+        return "opaque";
+    }
+    const decal = extras?.msfsDecal;
+    return decal === undefined
+        ? "transparent"
+        : `decal, color ${Number(decal.color.toFixed(3))}, normal ${Number(decal.normal.toFixed(3))}`;
 }
 
 class PainterGlbExporter extends GlbExporter {
@@ -49,9 +70,15 @@ class PainterGlbExporter extends GlbExporter {
         });
         this.materialsByJson = new Map(); // material JSON -> exported material
         this.otherUVTextures = new Set(); // texture infos left out
+        this.placements = undefined; // with UDIMs: material index -> where its triangles go
+        this.uncutTriangles = 0;
     }
 
     async export() {
+        this.writeMaterials();
+        if (this.options.udims?.length > 0) {
+            this.placeInUdims(this.options.udims);
+        }
         for (const node of this.meshNodes()) {
             const skinned = node.skin !== undefined;
             const mesh = skinned ? this.writeSkinnedMesh(node) : this.writeMesh(node.mesh);
@@ -65,29 +92,132 @@ class PainterGlbExporter extends GlbExporter {
             this.json.nodes.push(json);
         }
         this.json.scenes.push({ nodes: this.json.nodes.map((_, i) => i) });
-        this.nameMaterials();
         if (this.otherUVTextures.size > 0) {
             this.warnings.push(
                 `${this.otherUVTextures.size} texture(s) on a second UV set, which Painter doesn't support, were left out.`
+            );
+        }
+        if (this.uncutTriangles > 0) {
+            this.warnings.push(
+                `${this.uncutTriangles} triangle(s) repeat their texture too often for a UV tile and show it stretched.`
             );
         }
         await this.writeImages();
         return this.toGlb();
     }
 
-    /** What the export would contain, without reading geometry or textures. */
+    /**
+     * What the export would contain, without reading geometry or textures.
+     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[]}[]}}
+     *   kind: how the material is blended. A texture set has one shader, so only materials of the
+     *   same kind can share a UDIM.
+     */
     summarize() {
-        const materials = new Set();
+        const triangles = this.writeMaterials();
+        const materials = this.json.materials.map((material) => ({
+            name: material.name,
+            kind: materialKind(material),
+            textures: Object.values(material.extras?.msfsTextures ?? {}).filter(
+                (name) => typeof name === "string"
+            )
+        }));
+        return { triangles, materials };
+    }
+
+    /** Writes and names the materials of all shown meshes. Returns the number of triangles. */
+    writeMaterials() {
         let triangles = 0;
         for (const node of this.meshNodes()) {
             for (const primitive of this.shownPrimitives(this.gltf.meshes[node.mesh])) {
                 const { indices, attributes, mode } = primitive;
                 const count = this.gltf.accessors[indices ?? attributes.POSITION].count;
                 triangles += mode === 4 ? Math.floor(count / 3) : Math.max(count - 2, 0);
-                materials.add(this.writeMaterial(primitive.material));
+                this.writeMaterial(primitive.material);
             }
         }
-        return { textureSets: materials.size, triangles };
+        this.nameMaterials();
+        return triangles;
+    }
+
+    /**
+     * Replaces materials by UDIM materials. In a project with UV tiles all triangles have to lie
+     * inside a tile, so the other materials are placed as well: in the first tile.
+     * @param {{name: string, tiles: {udim: number, material: string}[]}[]} udims materials by
+     *   their name in summarize(); those not shown are left out
+     */
+    placeInUdims(udims) {
+        const materials = this.json.materials;
+        const indexByName = new Map(materials.map((material, i) => [material.name, i]));
+        this.placements = materials.map((material) => ({
+            json: material,
+            tile: [0, 0],
+            ...this.takeUVTransform(material)
+        }));
+        const udimMaterials = [];
+        for (const { name, tiles } of udims) {
+            const members = tiles.filter(({ material }) => indexByName.has(material));
+            if (members.length === 0) {
+                continue;
+            }
+            const first = materials[indexByName.get(members[0].material)];
+            const json = {
+                name,
+                alphaMode: first.alphaMode,
+                alphaCutoff: first.alphaCutoff,
+                doubleSided: members.some(
+                    ({ material }) => materials[indexByName.get(material)].doubleSided
+                ),
+                extras: { ...first.extras, msfsTextures: undefined, msfsTiles: [] }
+            };
+            for (const { udim, material } of members) {
+                const placement = this.placements[indexByName.get(material)];
+                if (materialKind(placement.json) !== materialKind(first)) {
+                    throw new Error(
+                        `UDIM "${name}": ${material} (${materialKind(placement.json)}) and ${first.name} (${materialKind(first)}) are blended differently and need separate UDIMs.`
+                    );
+                }
+                json.extras.msfsTiles.push({ udim, material: placement.json });
+                placement.json = json;
+                placement.tile = udimToTile(udim);
+            }
+            udimMaterials.push(json);
+        }
+        const members = new Set(this.placements.filter(({ json }) => udimMaterials.includes(json)));
+        this.json.materials = [
+            ...materials.filter((_, i) => !members.has(this.placements[i])),
+            ...udimMaterials
+        ];
+        this.nameMaterials();
+        this.placements.forEach((placement) => {
+            placement.index = this.json.materials.indexOf(placement.json);
+        });
+        this.extensionsUsed.delete("KHR_texture_transform");
+    }
+
+    /**
+     * Removes the UV transform from a material's textures, to be applied to its UVs instead.
+     * @returns {{transform?: mat3, clamped: [boolean, boolean]}}
+     */
+    takeUVTransform(material) {
+        const infos = [
+            material.pbrMetallicRoughness.baseColorTexture,
+            material.pbrMetallicRoughness.metallicRoughnessTexture,
+            material.normalTexture,
+            material.occlusionTexture,
+            material.emissiveTexture
+        ].filter((info) => info !== undefined);
+        const transforms = infos.map((info) => info.extensions?.KHR_texture_transform);
+        if (new Set(transforms.map((transform) => JSON.stringify(transform))).size > 1) {
+            this.warnings.push(
+                `The textures of ${material.name} have different UV transforms; all use the first one.`
+            );
+        }
+        infos.forEach((info) => delete info.extensions);
+        const sampler = this.json.samplers[this.json.textures[infos[0]?.index]?.sampler];
+        return {
+            transform: transforms[0] && fromTextureTransform(transforms[0]),
+            clamped: [sampler?.wrapS === CLAMP_TO_EDGE, sampler?.wrapT === CLAMP_TO_EDGE]
+        };
     }
 
     meshNodes() {
@@ -107,6 +237,10 @@ class PainterGlbExporter extends GlbExporter {
      *   primitive's own data (see bakeVertices).
      */
     writePrimitive(primitive, vertices = {}) {
+        const material = this.writeMaterial(primitive.material);
+        if (this.placements !== undefined) {
+            return this.writePlacedPrimitive(primitive, vertices, this.placements[material]);
+        }
         const attributes = {};
         for (const name of VertexAttributes) {
             if (vertices[name] !== undefined) {
@@ -119,15 +253,64 @@ class PainterGlbExporter extends GlbExporter {
         if (primitive.indices !== undefined) {
             json.indices = this.writeAccessor(primitive.indices, { target: ELEMENT_ARRAY_BUFFER });
         }
-        const material = this.writeMaterial(primitive.material);
         if (material !== undefined) {
             json.material = material;
         }
         return json;
     }
 
+    /** A primitive with its UVs moved into the UV tile of its material (see placeInUdims). */
+    writePlacedPrimitive(primitive, vertices, placement) {
+        const { index, tile, transform, clamped } = placement ?? { tile: [0, 0] };
+        const attributes = {};
+        for (const name of VertexAttributes) {
+            const accessor = this.gltf.accessors[primitive.attributes[name]];
+            const data = vertices[name] ?? (accessor && readAccessor(this.gltf, accessor, true));
+            if (data !== undefined) {
+                attributes[name] = { data, components: AttributeComponents[name] };
+            }
+        }
+        const vertexCount = attributes.POSITION.data.length / 3;
+        attributes.TEXCOORD_0 ??= {
+            data: new Float32Array(vertexCount * 2).fill(0.5),
+            components: 2
+        };
+        if (transform !== undefined) {
+            const uv = Float32Array.from(attributes.TEXCOORD_0.data);
+            for (let i = 0; i < uv.length; i += 2) {
+                const point = uv.subarray(i, i + 2);
+                vec2.transformMat3(point, point, transform);
+            }
+            attributes.TEXCOORD_0.data = uv;
+        }
+        const indices =
+            primitive.indices !== undefined
+                ? readAccessor(this.gltf, this.gltf.accessors[primitive.indices], false)
+                : Array.from({ length: vertexCount }, (_, i) => i);
+        const moved = moveToUVTile(
+            { indices: triangleList(indices, primitive.mode), attributes },
+            tile,
+            clamped
+        );
+        this.uncutTriangles += moved.uncut;
+        this.json.accessors.push({
+            bufferView: this.binary.addBufferView(moved.indices, { target: ELEMENT_ARRAY_BUFFER }),
+            componentType: UNSIGNED_INT,
+            count: moved.indices.length,
+            type: "SCALAR"
+        });
+        const json = { attributes: {}, indices: this.json.accessors.length - 1, mode: 4 };
+        for (const [name, data] of Object.entries(moved.attributes)) {
+            json.attributes[name] = this.writeVertices(name, data);
+        }
+        if (index !== undefined) {
+            json.material = index;
+        }
+        return json;
+    }
+
     writeVertices(name, data) {
-        const components = name === "TANGENT" ? 4 : 3;
+        const components = AttributeComponents[name];
         this.json.accessors.push({
             bufferView: this.binary.addBufferView(data, { target: ARRAY_BUFFER }),
             componentType: FLOAT,
@@ -262,6 +445,7 @@ class PainterGlbExporter extends GlbExporter {
         const compConversion = hasCompOcclusion ? "squareRed" : "opaque";
         const emissive = restValue(material, "emissiveFactor");
         const brightest = Math.max(1, ...emissive);
+        const normalConversion = this.normalMapConversion(material);
         const json = {
             name: material.name,
             pbrMetallicRoughness: {
@@ -271,7 +455,7 @@ class PainterGlbExporter extends GlbExporter {
                 baseColorTexture: texture(pbr.baseColorTexture, isOpaque ? "opaque" : undefined),
                 metallicRoughnessTexture: texture(pbr.metallicRoughnessTexture, compConversion)
             },
-            normalTexture: texture(material.normalTexture, this.normalMapConversion(material)),
+            normalTexture: texture(material.normalTexture, normalConversion),
             occlusionTexture: hasCompOcclusion
                 ? texture(pbr.metallicRoughnessTexture, compConversion)
                 : texture(material.occlusionTexture, "opaque"),
@@ -280,8 +464,22 @@ class PainterGlbExporter extends GlbExporter {
             alphaMode: material.alphaMode,
             alphaCutoff:
                 material.alphaMode === "MASK" ? restValue(material, "alphaCutoff") : undefined,
-            doubleSided: material.doubleSided,
-            extras: decal && { msfsDecal: { color: decal[0], normal: decal[1] } }
+            doubleSided: material.doubleSided
+        };
+        // The files the textures came from, for the Painter plugin to export them back to
+        const fileName = (info) =>
+            info && this.json.images[this.json.textures[info.index].source].name;
+        const directX = normalConversion === "directx";
+        const normal = fileName(json.normalTexture);
+        json.extras = {
+            msfsDecal: decal && { color: decal[0], normal: decal[1] },
+            msfsTextures: {
+                baseColor: fileName(json.pbrMetallicRoughness.baseColorTexture),
+                comp: fileName(json.pbrMetallicRoughness.metallicRoughnessTexture),
+                normal: directX ? normal?.replace(/_opengl$/, "") : normal, // renamed on conversion
+                emissive: fileName(json.emissiveTexture),
+                directX
+            }
         };
         return JSON.parse(JSON.stringify(json)); // drops undefined members
     }
