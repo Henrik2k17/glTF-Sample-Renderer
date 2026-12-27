@@ -23,6 +23,9 @@ import { moveToUVTile, triangleList, udimToTile } from "./uv_tiles.js";
 // - Alpha becomes opacity whatever the alpha mode says, so only alpha materials keep it.
 // - A geometry decal can blend its colour and its normals separately (e.g. rivets that only add
 //   normals): the factors are written as extras for the Painter plugin's decal shader.
+// - Transparent surfaces can lie exactly on each other, e.g. a decal that only adds normals on the
+//   one with its colour. Of surfaces at the same depth, the viewport loads the textures of one and
+//   shows the others' blurred to a flat colour, so they are moved apart a little.
 // - Compiled MSFS packages store occlusion as a square root in the comp map's red channel.
 // - Several materials can become the tiles of one UDIM texture set. glTF can't describe that, so
 //   the UDIM's material carries the original ones as extras for the Painter plugin.
@@ -31,6 +34,9 @@ import { moveToUVTile, triangleList, udimToTile } from "./uv_tiles.js";
 
 /** Largest texture side Painter works with. */
 const MaxPainterTextureSize = 4096;
+
+/** Distance between transparent surfaces that lie exactly on each other, in metres. */
+const LayerDistance = 0.0002;
 
 const AttributeComponents = { POSITION: 3, NORMAL: 3, TANGENT: 4, TEXCOORD_0: 2 };
 const VertexAttributes = Object.keys(AttributeComponents);
@@ -72,10 +78,12 @@ class PainterGlbExporter extends GlbExporter {
         this.otherUVTextures = new Set(); // texture infos left out
         this.placements = undefined; // with UDIMs: material index -> where its triangles go
         this.uncutTriangles = 0;
+        this.layers = new Map(); // material index -> how many LayerDistances it is raised
     }
 
     async export() {
         this.writeMaterials();
+        this.separateLayers();
         if (this.options.udims?.length > 0) {
             this.placeInUdims(this.options.udims);
         }
@@ -137,6 +145,81 @@ class PainterGlbExporter extends GlbExporter {
         }
         this.nameMaterials();
         return triangles;
+    }
+
+    /** Finds transparent materials with triangles in the same place and puts them on layers. */
+    separateLayers() {
+        const materialsByPlace = new Map(); // triangle centre -> material indices
+        const neighbours = new Map(); // material index -> materials in the same place
+        const center = vec3.create();
+        for (const node of this.meshNodes()) {
+            for (const primitive of this.shownPrimitives(this.gltf.meshes[node.mesh])) {
+                const material = this.writeMaterial(primitive.material);
+                if (this.json.materials[material]?.alphaMode !== "BLEND") {
+                    continue;
+                }
+                if (!neighbours.has(material)) {
+                    neighbours.set(material, new Set());
+                }
+                const { positions, matrix } = this.placedPositions(node, primitive);
+                const triangles = this.readTriangles(primitive, positions.length / 3);
+                for (let i = 0; i < triangles.length; i += 3) {
+                    for (let axis = 0; axis < 3; axis++) {
+                        center[axis] =
+                            (positions[triangles[i] * 3 + axis] +
+                                positions[triangles[i + 1] * 3 + axis] +
+                                positions[triangles[i + 2] * 3 + axis]) /
+                            3;
+                    }
+                    vec3.transformMat4(center, center, matrix);
+                    const place = Array.from(center, (v) => Math.round(v * 1e4)).join();
+                    const others = materialsByPlace.get(place);
+                    if (others === undefined) {
+                        materialsByPlace.set(place, [material]);
+                    } else if (!others.includes(material)) {
+                        for (const other of others) {
+                            neighbours.get(material).add(other);
+                            neighbours.get(other).add(material);
+                        }
+                        others.push(material);
+                    }
+                }
+            }
+        }
+        // Decals without colour on top: they change the lighting of what is below
+        const hasColor = (index) => this.json.materials[index].extras.msfsDecal?.color !== 0;
+        const materials = [...neighbours.keys()].sort((a, b) => hasColor(b) - hasColor(a) || a - b);
+        for (const material of materials) {
+            const used = new Set(Array.from(neighbours.get(material), (m) => this.layers.get(m)));
+            let layer = 0;
+            while (used.has(layer)) {
+                layer++;
+            }
+            this.layers.set(material, layer);
+        }
+    }
+
+    /** Positions of a primitive and the matrix that takes them to world space. */
+    placedPositions(node, primitive) {
+        if (node.skin !== undefined) {
+            const joints = this.jointMatrices(this.gltf.skins[node.skin]);
+            const positions = this.bakeVertices(node, primitive, joints).POSITION;
+            return { positions, matrix: mat4.create() };
+        }
+        const accessor = this.gltf.accessors[primitive.attributes.POSITION];
+        return {
+            positions: readAccessor(this.gltf, accessor, true),
+            matrix: node.getRenderedWorldTransform()
+        };
+    }
+
+    /** Vertex indices of a primitive as a list of triangles. */
+    readTriangles(primitive, vertexCount) {
+        const indices =
+            primitive.indices !== undefined
+                ? readAccessor(this.gltf, this.gltf.accessors[primitive.indices], false)
+                : Array.from({ length: vertexCount }, (_, i) => i);
+        return triangleList(indices, primitive.mode);
     }
 
     /**
@@ -238,6 +321,13 @@ class PainterGlbExporter extends GlbExporter {
      */
     writePrimitive(primitive, vertices = {}) {
         const material = this.writeMaterial(primitive.material);
+        if (this.layers.get(material) > 0) {
+            vertices = this.raiseVertices(
+                primitive,
+                vertices,
+                this.layers.get(material) * LayerDistance
+            );
+        }
         if (this.placements !== undefined) {
             return this.writePlacedPrimitive(primitive, vertices, this.placements[material]);
         }
@@ -257,6 +347,21 @@ class PainterGlbExporter extends GlbExporter {
             json.material = material;
         }
         return json;
+    }
+
+    /** The vertices for writePrimitive, moved outwards. */
+    raiseVertices(primitive, vertices, distance) {
+        const [position, normal] = ["POSITION", "NORMAL"].map((name) => {
+            const accessor = this.gltf.accessors[primitive.attributes[name]];
+            return vertices[name] ?? (accessor && readAccessor(this.gltf, accessor, true));
+        });
+        if (normal === undefined) {
+            return vertices;
+        }
+        return {
+            ...vertices,
+            POSITION: Float32Array.from(position, (v, i) => v + normal[i] * distance)
+        };
     }
 
     /** A primitive with its UVs moved into the UV tile of its material (see placeInUdims). */
@@ -283,12 +388,8 @@ class PainterGlbExporter extends GlbExporter {
             }
             attributes.TEXCOORD_0.data = uv;
         }
-        const indices =
-            primitive.indices !== undefined
-                ? readAccessor(this.gltf, this.gltf.accessors[primitive.indices], false)
-                : Array.from({ length: vertexCount }, (_, i) => i);
         const moved = moveToUVTile(
-            { indices: triangleList(indices, primitive.mode), attributes },
+            { indices: this.readTriangles(primitive, vertexCount), attributes },
             tile,
             clamped
         );
