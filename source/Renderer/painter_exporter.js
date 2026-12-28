@@ -116,18 +116,20 @@ class PainterGlbExporter extends GlbExporter {
 
     /**
      * What the export would contain, without reading geometry or textures.
-     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[]}[]}}
+     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[], indices: number[]}[]}}
      *   kind: how the material is blended. A texture set has one shader, so only materials of the
-     *   same kind can share a UDIM.
+     *   same kind can share a UDIM. indices: the glTF's materials, identical ones become one.
      */
     summarize() {
         const triangles = this.writeMaterials();
-        const materials = this.json.materials.map((material) => ({
+        const sources = [...this.materialMap];
+        const materials = this.json.materials.map((material, written) => ({
             name: material.name,
             kind: materialKind(material),
             textures: Object.values(material.extras?.msfsTextures ?? {}).filter(
                 (name) => typeof name === "string"
-            )
+            ),
+            indices: sources.filter(([, index]) => index === written).map(([source]) => source)
         }));
         return { triangles, materials };
     }

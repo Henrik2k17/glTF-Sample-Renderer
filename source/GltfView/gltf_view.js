@@ -127,8 +127,9 @@ class GltfView {
     /**
      * What exportPainterGlb would export.
      * @param {GltfState} state
-     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[]}[]}}
-     *   One texture set per material; only materials of the same kind can share a UDIM.
+     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[], indices: number[]}[]}}
+     *   One texture set per material; only materials of the same kind can share a UDIM. indices:
+     *   the glTF's materials it stands for.
      */
     summarizePainterGlb(state) {
         return new PainterGlbExporter(state.gltf, this.exportOptions(state)).summarize();
