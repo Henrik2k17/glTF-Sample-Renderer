@@ -1,14 +1,16 @@
 // Helpers for Microsoft Flight Simulator (ASOBO_*) glTF extensions.
 
 /**
- * Returns true for materials flagged with ASOBO_material_invisible. MSFS uses these for
- * collision shells, LOD bounding boxes and other helper geometry that is never drawn in the sim.
+ * Returns true for materials of helper geometry that is never drawn in the sim:
+ * ASOBO_material_invisible (collision shells, LOD bounding boxes, ...) and
+ * ASOBO_material_environment_occluder (only blocks environment reflections).
  * @param {object} material - A gltfMaterial.
  * @returns {boolean}
  */
 function isMsfsInvisibleMaterial(material) {
-    const invisible = material?.extensions?.ASOBO_material_invisible;
-    return invisible !== undefined && invisible.enabled !== false;
+    const { ASOBO_material_invisible: invisible, ASOBO_material_environment_occluder: occluder } =
+        material?.extensions ?? {};
+    return [invisible, occluder].some((ext) => ext !== undefined && ext.enabled !== false);
 }
 
 /**

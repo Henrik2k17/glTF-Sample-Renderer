@@ -2,7 +2,7 @@ import { vec3 } from "gl-matrix";
 import { jsToGl } from "./utils.js";
 import { gltfAccessor } from "./accessor.js";
 import { GltfObject } from "./gltf_object.js";
-import { isMsfsInvisibleMaterial } from "./msfs.js";
+import { isMsfsAsset, isMsfsInvisibleMaterial } from "./msfs.js";
 
 function getSceneExtents(gltf, sceneIndex, outMin, outMax) {
     // MSFS helper geometry (e.g. a 150 m LOD bounding box) would dominate the framing.
@@ -14,7 +14,8 @@ function getSceneExtents(gltf, sceneIndex, outMin, outMax) {
 }
 
 function computeSceneExtents(gltf, sceneIndex, outMin, outMax, skipMsfsInvisible) {
-    computeNodesExtents(gltf, gltf.scenes[sceneIndex].nodes, outMin, outMax, skipMsfsInvisible);
+    const boxes = getNodesBoxes(gltf, gltf.scenes[sceneIndex].nodes, skipMsfsInvisible);
+    uniteBoxes(isMsfsAsset(gltf) ? withoutStrayBoxes(boxes) : boxes, outMin, outMax);
 }
 
 /**
@@ -22,18 +23,56 @@ function computeSceneExtents(gltf, sceneIndex, outMin, outMax, skipMsfsInvisible
  * Leaves outMin at +Infinity if the subtree has no geometry.
  */
 function getNodeExtents(gltf, nodeIndex, outMin, outMax) {
-    computeNodesExtents(gltf, [nodeIndex], outMin, outMax, true);
+    uniteBoxes(getNodesBoxes(gltf, [nodeIndex], true), outMin, outMax);
     if (outMin[0] === Number.POSITIVE_INFINITY) {
-        computeNodesExtents(gltf, [nodeIndex], outMin, outMax, false);
+        uniteBoxes(getNodesBoxes(gltf, [nodeIndex], false), outMin, outMax);
     }
 }
 
-function computeNodesExtents(gltf, rootNodeIndices, outMin, outMax, skipMsfsInvisible) {
+/**
+ * Drops the few parts that lie far away from all others, e.g. misplaced cargo floor rollers 175 m
+ * beside the PMDG 777F: at most 1% of the parts, beyond a gap as wide as everything else.
+ * @param {{min: vec3, max: vec3}[]} boxes
+ * @returns {{min: vec3, max: vec3}[]}
+ */
+function withoutStrayBoxes(boxes) {
+    const maxStrays = Math.floor(boxes.length * 0.01);
+    if (maxStrays === 0) {
+        return boxes;
+    }
+    const centers = boxes.map(({ min, max }) => vec3.lerp(vec3.create(), min, max, 0.5));
+    const median = [0, 1, 2].map(
+        (i) => centers.map((center) => center[i]).sort((a, b) => a - b)[centers.length >> 1]
+    );
+    const parts = boxes.map((box, index) => {
+        const distance = vec3.distance(centers[index], median);
+        const radius = (box.max[0] - box.min[0]) / 2; // the boxes are cubes around spheres
+        return { box, near: distance - radius, far: distance + radius };
+    });
+    parts.sort((a, b) => a.near - b.near);
+    let reach = 0;
+    for (const [index, part] of parts.entries()) {
+        if (index >= parts.length - maxStrays && part.near > 2 * reach) {
+            return parts.slice(0, index).map(({ box }) => box);
+        }
+        reach = Math.max(reach, part.far);
+    }
+    return boxes;
+}
+
+function uniteBoxes(boxes, outMin, outMax) {
     for (const i of [0, 1, 2]) {
         outMin[i] = Number.POSITIVE_INFINITY;
         outMax[i] = Number.NEGATIVE_INFINITY;
     }
+    for (const { min, max } of boxes) {
+        vec3.min(outMin, outMin, min);
+        vec3.max(outMax, outMax, max);
+    }
+}
 
+function getNodesBoxes(gltf, rootNodeIndices, skipMsfsInvisible) {
+    const boxes = [];
     let nodeIndices = rootNodeIndices.slice();
     while (nodeIndices.length > 0) {
         const node = gltf.nodes[nodeIndices.pop()];
@@ -61,13 +100,11 @@ function computeNodesExtents(gltf, rootNodeIndices, outMin, outMax, skipMsfsInvi
             const assetMin = vec3.create();
             const assetMax = vec3.create();
             getExtentsFromAccessor(accessor, node.getRenderedWorldTransform(), assetMin, assetMax);
-
-            for (const i of [0, 1, 2]) {
-                outMin[i] = Math.min(outMin[i], assetMin[i]);
-                outMax[i] = Math.max(outMax[i], assetMax[i]);
-            }
+            boxes.push({ min: assetMin, max: assetMax });
         }
     }
+
+    return boxes;
 }
 
 function getExtentsFromAccessor(accessor, worldTransform, outMin, outMax) {

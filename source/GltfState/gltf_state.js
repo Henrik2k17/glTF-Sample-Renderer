@@ -172,7 +172,7 @@ class GltfState {
             internalMSAA: 4,
             /** Use RGBA16F floating-point main framebuffer instead of RGBA8 */
             floatingPointFramebuffer: true,
-            /** Render MSFS helper geometry (ASOBO_material_invisible), e.g. collision shells */
+            /** Render MSFS helper geometry (invisible and environment occluder materials), e.g. collision shells */
             showMsfsInvisibleMaterials: false,
             /** Skip primitives whose bounding box is outside the view frustum */
             frustumCulling: true,

@@ -30,8 +30,8 @@ class MsfsAnimatableExtension extends GltfObject {
 }
 
 /**
- * ASOBO_material_UV_options. The exporter omits floats that are 0, so a missing tiling really
- * is a tiling of 0 (3ds Max defaults to 1).
+ * ASOBO_material_UV_options. A missing tiling is the 3ds Max default of 1: packages have
+ * materials with only the clamp flags (PMDG 777F), which a tiling of 0 would paint with one texel.
  */
 class ASOBO_material_UV_options extends MsfsAnimatableExtension {
     static animatedProperties = ["UVOffsetU", "UVOffsetV", "UVTilingU", "UVTilingV", "UVRotation"];
@@ -42,8 +42,8 @@ class ASOBO_material_UV_options extends MsfsAnimatableExtension {
         this.clampUVZ = false;
         this.UVOffsetU = 0;
         this.UVOffsetV = 0;
-        this.UVTilingU = 0;
-        this.UVTilingV = 0;
+        this.UVTilingU = 1;
+        this.UVTilingV = 1;
         this.UVRotation = 0;
     }
 }
@@ -86,8 +86,8 @@ const AnimatedExtensionPointer = /^\/materials\/(\d+)\/extensions\/(ASOBO_materi
 /**
  * Adds the animatable MSFS extensions that animations target but the material lacks (e.g. the
  * DA62 C_Tire_Blurred, whose UV offset is animated without ASOBO_material_UV_options), so the
- * animation finds its property. Defaults are neutral: an identity UV transform (tiling 1, not
- * the exporter's omitted-means-0), no dirt, no mud/dust. Call before gltf.initGl.
+ * animation finds its property. Defaults are neutral: an identity UV transform, no dirt, no
+ * mud/dust. Call before gltf.initGl.
  */
 function addAnimatedMsfsMaterialExtensions(gltf) {
     for (const animation of gltf.animations ?? []) {
@@ -106,10 +106,6 @@ function addAnimatedMsfsMaterialExtensions(gltf) {
             const extension = new ExtensionClass();
             extension.json = {};
             extension.addedForAnimation = true;
-            if (extension instanceof ASOBO_material_UV_options) {
-                extension.UVTilingU = 1;
-                extension.UVTilingV = 1;
-            }
             material.extensions[match[2]] = extension;
         }
     }
