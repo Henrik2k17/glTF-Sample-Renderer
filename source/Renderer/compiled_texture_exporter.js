@@ -6,7 +6,7 @@ import {
 
 /**
  * Turns textures compiled by the MSFS 2024 package builder (KTX2) back into source images. The
- * GPU decodes them (see TextureReader.readCompiled), workers encode the PNGs. dispose() it
+ * GPU decodes them (see TextureReader.readCompiled), workers encode the images. dispose() it
  * when done.
  */
 class CompiledTextureExporter {
@@ -26,11 +26,12 @@ class CompiledTextureExporter {
     /**
      * At most workerCount calls may be pending.
      * @param {Uint8Array} bytes a KTX2 file
-     * @returns {Promise<{png: Blob, flags: string[], hasTransparency: boolean, hasAlpha: boolean}>}
+     * @param {"png" | "tiff"} [format]
+     * @returns {Promise<{image: Blob, flags: string[], hasTransparency: boolean, hasAlpha: boolean}>}
      *   flags: the builder's bitmap flags, empty if the file has none; hasTransparency: whether
-     *   the builder kept an alpha channel; hasAlpha: whether the PNG has one
+     *   the builder kept an alpha channel; hasAlpha: whether the image has one
      */
-    async export(bytes) {
+    async export(bytes, format = "png") {
         if (!isBlockCompressedKtx2(bytes)) {
             throw new Error("not a KTX2 file with plain block-compressed data");
         }
@@ -46,8 +47,9 @@ class CompiledTextureExporter {
         );
         // The builder compiles greyscale images to BC4, whatever their slot.
         const grey = image.compressed.format.startsWith("BC4");
-        const { png, hasAlpha } = await this.encode({ width: image.width, height: image.height, pixels, grey });
-        return { png, flags, hasTransparency: metadata.get("ASOBO_transp")?.[0] === 1, hasAlpha };
+        const { width, height } = image;
+        const encoded = await this.encode({ width, height, pixels, grey, format });
+        return { image: encoded.image, flags, hasTransparency: metadata.get("ASOBO_transp")?.[0] === 1, hasAlpha: encoded.hasAlpha };
     }
 
     encode(message) {
