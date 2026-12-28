@@ -59,7 +59,8 @@ const allowedExtensions = [
     "EXT_mesh_gpu_instancing",
     "EXT_meshopt_compression",
     "EXT_texture_webp",
-    "MSFT_texture_dds"
+    "MSFT_texture_dds",
+    "ASOBO_unique_id"
 ];
 
 class glTF extends GltfObject {

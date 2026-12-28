@@ -15,6 +15,7 @@ import {
     limitedImageSize,
     downsampleRgba
 } from "../ResourceLoader/image_decoders.js";
+import { unpackKtx2 } from "../ResourceLoader/ktx2_unpacker.js";
 
 class gltfImage extends GltfObject {
     static animatedProperties = [];
@@ -422,10 +423,11 @@ class gltfImage extends GltfObject {
     }
 
     /**
-     * KTX2 with plain block-compressed data (e.g. textures compiled by MSFS 2024) is uploaded
+     * KTX2 with block-compressed data (e.g. textures compiled by MSFS 2024) is uploaded
      * as is; other KTX2 files (Basis Universal) are transcoded by libktx.
      */
     async setKtx2FromBytes(gltf, array) {
+        array = await unpackKtx2(array);
         if (isBlockCompressedKtx2(array)) {
             this.image = decodeBlockCompressedKtx2(array, gltf.maxTextureSize);
         } else if (gltf.ktxDecoder !== undefined) {

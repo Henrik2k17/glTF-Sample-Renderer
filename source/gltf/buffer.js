@@ -57,7 +57,11 @@ class gltfBuffer extends GltfObject {
                     );
                     return;
                 }
-                response.arrayBuffer().then((buffer) => {
+                // MSFS packages can have their buffers zlib-compressed
+                const content = /\.fsc$/i.test(this.uri)
+                    ? new Response(response.body.pipeThrough(new DecompressionStream("deflate")))
+                    : response;
+                return content.arrayBuffer().then((buffer) => {
                     this.buffer = buffer;
                     resolve();
                 });

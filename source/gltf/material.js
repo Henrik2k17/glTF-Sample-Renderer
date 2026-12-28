@@ -2,6 +2,7 @@ import { mat3, vec3, vec4 } from "gl-matrix";
 import { gltfTextureInfo } from "./texture.js";
 import { jsToGl, initGlForMembers } from "./utils.js";
 import { GltfObject } from "./gltf_object.js";
+import { isSquareRootNormal } from "../ResourceLoader/image_decoders.js";
 import { translateMsfsMaterialJson } from "./msfs.js";
 import { fromJsonMsfsMaterialExtensions, initMsfsMaterial } from "./msfs_material.js";
 
@@ -232,27 +233,34 @@ class gltfMaterial extends GltfObject {
         }
 
         // Two channel (BC5) normal maps only store X and Y; signed (SNORM) ones are sampled
-        // as -1..1 already, and store sign(v) * sqrt(|v|) (MSFS 2024 compiled KTX2; the sim
-        // decodes sign(v) * v^2).
-        const compressedFormat = (textureInfo) => {
+        // as -1..1 already.
+        const compressedOf = (textureInfo) => {
             const texture = gltf.textures[textureInfo?.index];
-            return gltf.images[texture?.source]?.image?.compressed?.format;
+            return gltf.images[texture?.source]?.image?.compressed;
         };
-        const normalFormat = compressedFormat(this.normalTexture);
+        const normalCompressed = compressedOf(this.normalTexture);
+        const normalFormat = normalCompressed?.format;
         if (normalFormat === "BC5" || normalFormat === "BC5_SNORM") {
             this.defines.push("NORMAL_MAP_RECONSTRUCT_Z 1");
         }
         if (normalFormat === "BC5_SNORM") {
             this.defines.push("NORMAL_MAP_SNORM 1");
         }
-        const clearcoatNormalFormat = compressedFormat(
+        if (isSquareRootNormal(normalCompressed)) {
+            this.defines.push("NORMAL_MAP_SQUARE_ROOT 1");
+        }
+        const clearcoatNormalCompressed = compressedOf(
             this.extensions?.KHR_materials_clearcoat?.clearcoatNormalTexture
         );
+        const clearcoatNormalFormat = clearcoatNormalCompressed?.format;
         if (clearcoatNormalFormat === "BC5" || clearcoatNormalFormat === "BC5_SNORM") {
             this.defines.push("CLEARCOAT_NORMAL_MAP_RECONSTRUCT_Z 1");
         }
         if (clearcoatNormalFormat === "BC5_SNORM") {
             this.defines.push("CLEARCOAT_NORMAL_MAP_SNORM 1");
+        }
+        if (isSquareRootNormal(clearcoatNormalCompressed)) {
+            this.defines.push("CLEARCOAT_NORMAL_MAP_SQUARE_ROOT 1");
         }
 
         if (this.normalTexture !== undefined) {

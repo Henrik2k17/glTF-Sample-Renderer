@@ -1,5 +1,6 @@
 import { GL } from "./webgl.js";
 import { gltfTextureInfo } from "../gltf/texture.js";
+import { isSquareRootNormal } from "../ResourceLoader/image_decoders.js";
 
 const vertexSource = `#version 300 es
 void main() {
@@ -18,13 +19,17 @@ uniform bool u_TwoChannel;
 // 0: as stored; 1, 2: as an OpenGL (glTF) normal map, from an OpenGL (1) or DirectX (2) one
 uniform int u_NormalMap;
 uniform bool u_SquareRed;
+uniform bool u_SquareRootNormal;
 out vec4 color;
 void main() {
     // Row 0 of the read back pixels is v = 0, the first row of the image.
     vec4 texel = texture(u_Texture, gl_FragCoord.xy / u_Size);
     if (u_NormalMap != 0) {
-        // decoded like material_info.glsl does: signed maps store sign(v) * sqrt(|v|)
-        vec3 n = u_Signed ? vec3(sign(texel.xy) * texel.xy * texel.xy, texel.z) : texel.rgb * 2.0 - 1.0;
+        // decoded like material_info.glsl does
+        vec3 n = u_Signed ? texel.rgb : texel.rgb * 2.0 - 1.0;
+        if (u_SquareRootNormal) {
+            n.xy = sign(n.xy) * n.xy * n.xy;
+        }
         if (u_NormalMap == 2) {
             n.y = -n.y;
         }
@@ -90,7 +95,8 @@ class TextureReader {
             signed: gl.getUniformLocation(program, "u_Signed"),
             twoChannel: gl.getUniformLocation(program, "u_TwoChannel"),
             normalMap: gl.getUniformLocation(program, "u_NormalMap"),
-            squareRed: gl.getUniformLocation(program, "u_SquareRed")
+            squareRed: gl.getUniformLocation(program, "u_SquareRed"),
+            squareRootNormal: gl.getUniformLocation(program, "u_SquareRootNormal")
         };
         this.vertexArray = gl.createVertexArray();
     }
@@ -123,7 +129,7 @@ class TextureReader {
             width,
             height,
             () => this.webGl.setTexture(this.locations.texture, gltf, textureInfo, 0),
-            { srgb, format: image.image.compressed?.format, normalMap }
+            { srgb, compressed: image.image.compressed, normalMap }
         );
         return pixels && { width, height, pixels, sourceWidth, sourceHeight };
     }
@@ -158,7 +164,11 @@ class TextureReader {
                     return true;
                 },
                 // "opengl" leaves the green channel as it is
-                { format, normalMap: format === "BC5_SNORM" ? "opengl" : undefined, squareRed }
+                {
+                    compressed: image.compressed,
+                    normalMap: format === "BC5_SNORM" ? "opengl" : undefined,
+                    squareRed
+                }
             );
         } finally {
             gl.deleteTexture(texture);
@@ -170,8 +180,9 @@ class TextureReader {
      * @param {() => boolean} bindTexture binds the texture to unit 0, false if it is not available
      * @returns {Uint8ClampedArray | undefined}
      */
-    draw(width, height, bindTexture, { srgb = false, format = "", normalMap, squareRed = false }) {
+    draw(width, height, bindTexture, { srgb = false, compressed, normalMap, squareRed = false }) {
         const gl = this.webGl.context;
+        const format = compressed?.format ?? "";
         if (this.program === undefined) {
             this.createProgram();
         }
@@ -208,6 +219,7 @@ class TextureReader {
                 gl.uniform1i(this.locations.twoChannel, format.startsWith("BC5") ? 1 : 0);
                 gl.uniform1i(this.locations.normalMap, { opengl: 1, directx: 2 }[normalMap] ?? 0);
                 gl.uniform1i(this.locations.squareRed, squareRed ? 1 : 0);
+                gl.uniform1i(this.locations.squareRootNormal, isSquareRootNormal(compressed) ? 1 : 0);
                 gl.bindVertexArray(this.vertexArray);
                 gl.disable(gl.BLEND);
                 gl.disable(gl.DEPTH_TEST);

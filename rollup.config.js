@@ -6,7 +6,7 @@ import {wasm} from "@rollup/plugin-wasm";
 import license from "rollup-plugin-license";
 
 
-export default {
+const renderer = {
     strictDeprecations: true,
     onwarn(warning, warn) {
         // Harmless: third-party CJS deps reference top-level `this`, which Rollup rewrites to `undefined`.
@@ -61,3 +61,25 @@ export default {
         }),
     ]
 };
+
+// Decompresses the textures of the sim's own MSFS packages (see ResourceLoader/ktx2_unpacker.js)
+const krakenWorker = {
+    strictDeprecations: true,
+    input: 'source/ResourceLoader/kraken.worker.js',
+    output: {
+        file: 'dist/libs/kraken.worker.js',
+        format: 'esm'
+    },
+    plugins: [
+        resolve({browser: true, preferBuiltins: false}),
+        license({
+            banner: {
+                content: {
+                    file: 'LICENSE_BANNER.txt',
+                }
+            }
+        }),
+    ]
+};
+
+export default [renderer, krakenWorker];

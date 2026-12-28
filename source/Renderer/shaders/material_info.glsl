@@ -124,8 +124,8 @@ struct MaterialInfo
 
 
 // linearstep of the 3ds Max shaders; with lo == hi (a zero threshold) it is a hard step.
-// Signed (SNORM) normal maps of MSFS 2024 compiled packages store sign(v) * sqrt(|v|) per
-// channel; the sim decodes sign(v) * v^2 (shader pack, ph_base_gbuffer).
+// Signed (SNORM) normal maps in the KTX2 files of MSFS 2024 compiled packages store
+// sign(v) * sqrt(|v|) per channel; the sim decodes sign(v) * v^2 (shader pack, ph_base_gbuffer).
 vec2 decodeSignedSquare(vec2 v)
 {
     return sign(v) * v * v;
@@ -264,7 +264,10 @@ vec3 applyMsfsDetailNormal(vec3 n)
     vec2 detail = vec2(0.0);
 #ifdef MSFS_DETAIL_NORMAL_MAP
 #ifdef MSFS_DETAIL_NORMAL_SNORM
-    detail = decodeSignedSquare(texture(u_MsfsDetailNormalSampler, getMsfsDetailUV(u_MsfsDetailNormalUVSet)).rg);
+    detail = texture(u_MsfsDetailNormalSampler, getMsfsDetailUV(u_MsfsDetailNormalUVSet)).rg;
+#ifdef MSFS_DETAIL_NORMAL_SQUARE_ROOT
+    detail = decodeSignedSquare(detail);
+#endif
 #else
     detail = texture(u_MsfsDetailNormalSampler, getMsfsDetailUV(u_MsfsDetailNormalUVSet)).rg * 2.0 - vec2(1.0);
 #endif
@@ -501,9 +504,11 @@ NormalInfo getNormalInfo(vec3 v)
     info.ntex = vec3(0.0, 0.0, 1.0);
 #ifdef HAS_NORMAL_MAP
 #ifdef NORMAL_MAP_SNORM
-    // signed texture format (BC5 SNORM in MSFS 2024 compiled KTX2): -1..1, square-root encoded
+    // signed texture format (BC5 SNORM of MSFS packages): sampled as -1..1
     info.ntex = texture(u_NormalSampler, UV).rgb;
+#ifdef NORMAL_MAP_SQUARE_ROOT
     info.ntex.xy = decodeSignedSquare(info.ntex.xy);
+#endif
 #else
     info.ntex = texture(u_NormalSampler, UV).rgb * 2.0 - vec3(1.0);
 #endif
@@ -544,7 +549,9 @@ vec3 getClearcoatNormal(NormalInfo normalInfo)
 #ifdef HAS_CLEARCOAT_NORMAL_MAP
 #ifdef CLEARCOAT_NORMAL_MAP_SNORM
     vec3 n = texture(u_ClearcoatNormalSampler, getClearcoatNormalUV()).rgb;
+#ifdef CLEARCOAT_NORMAL_MAP_SQUARE_ROOT
     n.xy = decodeSignedSquare(n.xy);
+#endif
 #else
     vec3 n = texture(u_ClearcoatNormalSampler, getClearcoatNormalUV()).rgb * 2.0 - vec3(1.0);
 #endif

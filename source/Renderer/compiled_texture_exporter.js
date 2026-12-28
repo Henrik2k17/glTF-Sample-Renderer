@@ -3,6 +3,7 @@ import {
     isBlockCompressedKtx2,
     readKtx2KeyValues
 } from "../ResourceLoader/image_decoders.js";
+import { unpackKtx2 } from "../ResourceLoader/ktx2_unpacker.js";
 
 /**
  * Turns textures compiled by the MSFS 2024 package builder (KTX2) back into source images. The
@@ -32,6 +33,7 @@ class CompiledTextureExporter {
      *   the builder kept an alpha channel; hasAlpha: whether the image has one
      */
     async export(bytes, format = "png") {
+        bytes = await unpackKtx2(bytes);
         if (!isBlockCompressedKtx2(bytes)) {
             throw new Error("not a KTX2 file with plain block-compressed data");
         }

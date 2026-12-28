@@ -26,6 +26,15 @@ const CompressedFormats = {
     BC5_SNORM: { blockBytes: 16, channels: 2 }
 };
 
+/**
+ * Whether a signed normal map stores sign(v) * sqrt(|v|) per channel. The MSFS 2024 package
+ * builder does that in its KTX2 files; the DDS files of MSFS 2020 packages store v itself.
+ * @param {object | undefined} compressed The compressed member of a decoded image
+ */
+function isSquareRootNormal(compressed) {
+    return compressed?.format === "BC5_SNORM" && compressed.container === "ktx2";
+}
+
 // KTX2 vkFormat values of the block-compressed formats above
 const VkFormats = {
     131: "BC1", // BC1_RGB_UNORM
@@ -52,11 +61,25 @@ const Ktx2Identifier = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x
  * @param {Uint8Array} bytes
  */
 function isBlockCompressedKtx2(bytes) {
+    return supercompressionOfBlocks(bytes) === 0;
+}
+
+/**
+ * True for a KTX2 file with block-compressed data that is additionally compressed with Oodle
+ * Kraken (the sim's own MSFS 2024 packages). unpackKtx2 makes it a file as above.
+ * @param {Uint8Array} bytes
+ */
+function isKrakenKtx2(bytes) {
+    return supercompressionOfBlocks(bytes) === 0x10000; // first scheme reserved for vendors
+}
+
+/** The supercompression scheme of a KTX2 file with block-compressed data, undefined for others. */
+function supercompressionOfBlocks(bytes) {
     if (bytes.byteLength < 80 || Ktx2Identifier.some((value, i) => bytes[i] !== value)) {
-        return false;
+        return undefined;
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return VkFormats[view.getUint32(12, true)] !== undefined && view.getUint32(44, true) === 0;
+    return VkFormats[view.getUint32(12, true)] !== undefined ? view.getUint32(44, true) : undefined;
 }
 
 /**
@@ -187,17 +210,17 @@ function readKtx2KeyValues(bytes) {
 const Ktx2HeaderBytes = 80 + 16 * 24;
 
 /**
- * Size, format and data size of a block-compressed KTX2 file (see isBlockCompressedKtx2) from
+ * Size, format and data size of a KTX2 file (isBlockCompressedKtx2 or isKrakenKtx2) from
  * its first Ktx2HeaderBytes bytes, without reading the image data.
  * @param {Uint8Array} header
  * @param {number} fileSize
  * @param {number} [maxSize] - As in decodeBlockCompressedKtx2: levels larger than this are left out.
  * @returns {object | undefined} { width, height, compressed: { format, byteLength }, byteCount }
- *   with byteCount = the bytes from the start of the file decodeBlockCompressedKtx2 needs, or
+ *   with byteLength = the uncompressed size, byteCount = the bytes from the start of the file decodeBlockCompressedKtx2 needs, or
  *   undefined if the file isn't a block-compressed 2D KTX2 file
  */
 function describeBlockCompressedKtx2(header, fileSize, maxSize = 0) {
-    if (!isBlockCompressedKtx2(header)) {
+    if (!isBlockCompressedKtx2(header) && !isKrakenKtx2(header)) {
         return undefined;
     }
     const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
@@ -212,7 +235,7 @@ function describeBlockCompressedKtx2(header, fileSize, maxSize = 0) {
     let byteCount = 0;
     for (let level = skip; level < levelCount; level++) {
         const entry = 80 + level * 24;
-        if (entry + 16 > header.byteLength) {
+        if (entry + 24 > header.byteLength) {
             return undefined;
         }
         const offset = Number(view.getBigUint64(entry, true));
@@ -220,7 +243,7 @@ function describeBlockCompressedKtx2(header, fileSize, maxSize = 0) {
         if (offset + length > fileSize) {
             break; // truncated file, as in decodeBlockCompressedKtx2
         }
-        byteLength += length;
+        byteLength += Number(view.getBigUint64(entry + 16, true));
         byteCount = Math.max(byteCount, offset + length);
     }
     if (byteLength === 0) {
@@ -251,8 +274,10 @@ const FourCCFormats = {
     DXT5: "BC3",
     ATI1: "BC4",
     BC4U: "BC4",
+    BC4S: "BC4_SNORM",
     ATI2: "BC5",
-    BC5U: "BC5"
+    BC5U: "BC5",
+    BC5S: "BC5_SNORM" // normal maps of packages built for MSFS 2020
 };
 
 const DxgiFormats = {
@@ -267,8 +292,10 @@ const DxgiFormats = {
     78: "BC3",
     79: "BC4",
     80: "BC4",
+    81: "BC4_SNORM",
     82: "BC5",
     83: "BC5",
+    84: "BC5_SNORM",
     97: "BC7",
     98: "BC7",
     99: "BC7",
@@ -547,8 +574,10 @@ function decodeImageBytes(mimeType, bytes) {
 }
 
 export {
+    isSquareRootNormal,
     CompressedFormats,
     isBlockCompressedKtx2,
+    isKrakenKtx2,
     decodeBlockCompressedKtx2,
     readKtx2KeyValues,
     describeBlockCompressedKtx2,

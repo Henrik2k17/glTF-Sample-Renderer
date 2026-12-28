@@ -1,5 +1,7 @@
 import { mat3, mat4, vec3 } from "gl-matrix";
 import { pushAccessor } from "./tangent_workers.js";
+import { gltfBuffer } from "./buffer.js";
+import { getMeshOptExtensionObject, hasMeshOptCompression } from "./extension_utils.js";
 // WebGL constants as numbers: the lookup tables below are built when the module loads, which can
 // be before webgl.js (GL) is initialized because of circular imports.
 const BYTE = 5120;
@@ -182,6 +184,43 @@ function copyTriangles(gltf, accessor, firstIndex, count) {
     }
     const componentType = restart ? UNSIGNED_INT : accessor.componentType;
     return pushAccessor(gltf, data, "SCALAR", componentType, ELEMENT_ARRAY_BUFFER);
+}
+
+/**
+ * The sim's own packages compress vertices and indices with meshopt. Unpacks each buffer view into
+ * a buffer of its own, for the functions here that read the buffers directly. Call before
+ * decodeMsfsCompiledGeometry.
+ */
+async function decompressMsfsBufferViews(gltf) {
+    const compressed = gltf.bufferViews.filter(hasMeshOptCompression);
+    if (!isMsfsCompiled(gltf) || compressed.length === 0) {
+        return;
+    }
+    await gltf.moptDecoder.ready;
+    for (const bufferView of compressed) {
+        const { buffer, byteOffset, byteLength, byteStride, count, mode, filter } =
+            getMeshOptExtensionObject(bufferView);
+        const source = new Uint8Array(gltf.buffers[buffer].buffer, byteOffset ?? 0, byteLength);
+        // The package builder declares its triangle lists as INDICES; the codec's header tells
+        const isTriangleCodec = (source[0] & 0xf0) === 0xe0;
+        const decoded = new Uint8Array(count * byteStride);
+        gltf.moptDecoder.decodeGltfBuffer(
+            decoded,
+            count,
+            byteStride,
+            source,
+            mode === "INDICES" && isTriangleCodec ? "TRIANGLES" : mode,
+            filter ?? "NONE"
+        );
+        const unpacked = new gltfBuffer();
+        unpacked.byteLength = decoded.byteLength;
+        unpacked.buffer = decoded.buffer;
+        gltf.buffers.push(unpacked);
+        bufferView.buffer = gltf.buffers.length - 1;
+        bufferView.byteOffset = 0;
+        delete bufferView.extensions.EXT_meshopt_compression;
+        delete bufferView.extensions.KHR_meshopt_compression;
+    }
 }
 
 /** Rest pose world transforms of all nodes, from their TRS. */
@@ -386,4 +425,9 @@ function rebindMsfsSkins(gltf) {
     return changed;
 }
 
-export { decodeMsfsCompiledGeometry, isMsfsCompiled, rebindMsfsSkins };
+export {
+    decodeMsfsCompiledGeometry,
+    decompressMsfsBufferViews,
+    isMsfsCompiled,
+    rebindMsfsSkins
+};

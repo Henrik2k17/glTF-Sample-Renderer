@@ -1,6 +1,7 @@
 import { mat3, vec2, vec3, vec4 } from "gl-matrix";
 import { GltfObject } from "./gltf_object.js";
 import { gltfTextureInfo } from "./texture.js";
+import { isSquareRootNormal } from "../ResourceLoader/image_decoders.js";
 import { getMsfsDrawOrder } from "./msfs.js";
 
 // MSFS (ASOBO_*) material features that need their own shader paths. The maths follows Asobo's
@@ -197,8 +198,12 @@ function initMsfsMaterial(material, gltf) {
             // Sampled raw: as an overlay 0.5 is neutral; as a blend color it is decoded in the shader.
             msfs.detailColor = addTexture(material, gltf, detail.detailColorTexture, "u_MsfsDetailColorSampler", true, "MSFS_DETAIL_COLOR_MAP 1");
             msfs.detailNormal = addTexture(material, gltf, detail.detailNormalTexture, "u_MsfsDetailNormalSampler", true, "MSFS_DETAIL_NORMAL_MAP 1");
-            if (gltf.images[gltf.textures[msfs.detailNormal?.index]?.source]?.image?.compressed?.format === "BC5_SNORM") {
+            const compressed = gltf.images[gltf.textures[msfs.detailNormal?.index]?.source]?.image?.compressed;
+            if (compressed?.format === "BC5_SNORM") {
                 material.defines.push("MSFS_DETAIL_NORMAL_SNORM 1");
+            }
+            if (isSquareRootNormal(compressed)) {
+                material.defines.push("MSFS_DETAIL_NORMAL_SQUARE_ROOT 1");
             }
         }
         // A blend mask also flattens the base normal map where the detail shows.
