@@ -8,6 +8,7 @@ import { gltfMaterial } from "../gltf/material.js";
 import { addAnimatedMsfsMaterialExtensions } from "../gltf/msfs_material.js";
 import { gltfLoader } from "../ResourceLoader/loader.js";
 import { GlbExporter } from "../Renderer/gltf_exporter.js";
+import { CompiledTextureExporter } from "../Renderer/compiled_texture_exporter.js";
 import { PainterGlbExporter } from "../Renderer/painter_exporter.js";
 import { getMsfsEmissiveMultiplier } from "../gltf/msfs.js";
 
@@ -76,6 +77,17 @@ class GltfView {
         }
         this.textureReader ??= new TextureReader(this.renderer.webGl);
         return this.textureReader.read(state.gltf, textureIndex, maxSize);
+    }
+
+    /**
+     * Creates an exporter that turns textures compiled by the MSFS 2024 package builder back
+     * into source images.
+     * @param {number} workerCount how many textures can be exported at the same time
+     * @returns {CompiledTextureExporter}
+     */
+    createCompiledTextureExporter(workerCount) {
+        this.textureReader ??= new TextureReader(this.renderer.webGl);
+        return new CompiledTextureExporter(this.textureReader, workerCount);
     }
 
     /**

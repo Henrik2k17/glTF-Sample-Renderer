@@ -160,6 +160,29 @@ function decodeBlockCompressedKtx2(bytes, maxSize = 0) {
     return { width: levels[0].width, height: levels[0].height, compressed: { format, levels, container: "ktx2" } };
 }
 
+/**
+ * The key/value data of a KTX2 file, e.g. the bitmap flags the MSFS 2024 package builder stores.
+ * @param {Uint8Array} bytes
+ * @returns {Map<string, Uint8Array>}
+ */
+function readKtx2KeyValues(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const entries = new Map();
+    let offset = view.getUint32(56, true);
+    const end = Math.min(offset + view.getUint32(60, true), bytes.byteLength);
+    while (offset + 4 <= end) {
+        const length = view.getUint32(offset, true);
+        const entry = bytes.subarray(offset + 4, Math.min(offset + 4 + length, end));
+        const keyEnd = entry.indexOf(0);
+        if (keyEnd < 0) {
+            break;
+        }
+        entries.set(new TextDecoder().decode(entry.subarray(0, keyEnd)), entry.subarray(keyEnd + 1));
+        offset += 4 + Math.ceil(length / 4) * 4;
+    }
+    return entries;
+}
+
 /** Bytes describeBlockCompressedKtx2 needs: the header and the index of up to 16 levels. */
 const Ktx2HeaderBytes = 80 + 16 * 24;
 
@@ -527,6 +550,7 @@ export {
     CompressedFormats,
     isBlockCompressedKtx2,
     decodeBlockCompressedKtx2,
+    readKtx2KeyValues,
     describeBlockCompressedKtx2,
     Ktx2HeaderBytes,
     skippedMipLevels,

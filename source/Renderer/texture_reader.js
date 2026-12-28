@@ -17,6 +17,7 @@ uniform bool u_Signed;
 uniform bool u_TwoChannel;
 // 0: as stored; 1, 2: as an OpenGL (glTF) normal map, from an OpenGL (1) or DirectX (2) one
 uniform int u_NormalMap;
+uniform bool u_SquareRed;
 out vec4 color;
 void main() {
     // Row 0 of the read back pixels is v = 0, the first row of the image.
@@ -40,6 +41,10 @@ void main() {
     if (u_TwoChannel) {
         // BC5 normal maps store X and Y only; show them like a full normal map
         texel.b = 1.0;
+    }
+    if (u_SquareRed) {
+        // compiled MSFS occlusion is stored as sqrt(AO), see pbr.frag
+        texel.r *= texel.r;
     }
     if (u_EncodeSRGB) {
         vec3 c = clamp(texel.rgb, 0.0, 1.0);
@@ -84,7 +89,8 @@ class TextureReader {
             encodeSRGB: gl.getUniformLocation(program, "u_EncodeSRGB"),
             signed: gl.getUniformLocation(program, "u_Signed"),
             twoChannel: gl.getUniformLocation(program, "u_TwoChannel"),
-            normalMap: gl.getUniformLocation(program, "u_NormalMap")
+            normalMap: gl.getUniformLocation(program, "u_NormalMap"),
+            squareRed: gl.getUniformLocation(program, "u_SquareRed")
         };
         this.vertexArray = gl.createVertexArray();
     }
@@ -104,16 +110,71 @@ class TextureReader {
         if (texture === undefined || image?.image === undefined || texture.type !== GL.TEXTURE_2D) {
             return undefined;
         }
-        const gl = this.webGl.context;
-        if (this.program === undefined) {
-            this.createProgram();
-        }
-
         const sourceWidth = image.image.width ?? maxSize;
         const sourceHeight = image.image.height ?? maxSize;
         const scale = Math.min(1, maxSize / Math.max(sourceWidth, sourceHeight));
         const width = Math.max(1, Math.round(sourceWidth * scale));
         const height = Math.max(1, Math.round(sourceHeight * scale));
+        // Reuse the texture as uploaded for rendering; sRGB textures are encoded back so the
+        // result shows the stored values. Textures not drawn yet are uploaded linear (raw).
+        const srgb = texture.initializedSRGB === true && texture.initialized !== true;
+        const textureInfo = new gltfTextureInfo(textureIndex, 0, !srgb);
+        const pixels = this.draw(
+            width,
+            height,
+            () => this.webGl.setTexture(this.locations.texture, gltf, textureInfo, 0),
+            { srgb, format: image.image.compressed?.format, normalMap }
+        );
+        return pixels && { width, height, pixels, sourceWidth, sourceHeight };
+    }
+
+    /**
+     * Reads a texture compiled by the MSFS 2024 package builder as the source image it was
+     * built from: full size, square-root encodings of normals and occlusion undone, normal maps
+     * with their Z and still in the DirectX convention. Single channel maps (BC4) are in red.
+     * @param {object} image A block-compressed image (see ResourceLoader/image_decoders.js)
+     * @param {boolean} squareRed whether red holds sqrt(AO)
+     * @returns {Uint8ClampedArray} RGBA pixels
+     */
+    readCompiled(image, squareRed) {
+        const gl = this.webGl.context;
+        const { format, levels } = image.compressed;
+        const internalFormat = this.webGl.getCompressedInternalFormat(format, true);
+        if (internalFormat === undefined) {
+            throw new Error(`${format} textures are not supported by this GPU or browser`);
+        }
+        const { width, height, data } = levels[0];
+        const texture = gl.createTexture();
+        try {
+            return this.draw(
+                width,
+                height,
+                () => {
+                    gl.bindTexture(gl.TEXTURE_2D, texture);
+                    gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, data);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                    gl.uniform1i(this.locations.texture, 0);
+                    return true;
+                },
+                // "opengl" leaves the green channel as it is
+                { format, normalMap: format === "BC5_SNORM" ? "opengl" : undefined, squareRed }
+            );
+        } finally {
+            gl.deleteTexture(texture);
+        }
+    }
+
+    /**
+     * Draws a texture into an RGBA8 target of the given size and reads that back.
+     * @param {() => boolean} bindTexture binds the texture to unit 0, false if it is not available
+     * @returns {Uint8ClampedArray | undefined}
+     */
+    draw(width, height, bindTexture, { srgb = false, format = "", normalMap, squareRed = false }) {
+        const gl = this.webGl.context;
+        if (this.program === undefined) {
+            this.createProgram();
+        }
 
         const saved = {
             framebuffer: gl.getParameter(gl.FRAMEBUFFER_BINDING),
@@ -135,22 +196,18 @@ class TextureReader {
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
 
         gl.useProgram(this.program);
-        // Reuse the texture as uploaded for rendering; sRGB textures are encoded back so the
-        // result shows the stored values. Textures not drawn yet are uploaded linear (raw).
-        const srgb = texture.initializedSRGB === true && texture.initialized !== true;
-        const textureInfo = new gltfTextureInfo(textureIndex, 0, !srgb);
         const pixels = new Uint8ClampedArray(width * height * 4);
         let bound = false;
         try {
-            bound = this.webGl.setTexture(this.locations.texture, gltf, textureInfo, 0);
+            bound = bindTexture();
             if (bound) {
                 gl.bindSampler(0, null);
                 gl.uniform2f(this.locations.size, width, height);
                 gl.uniform1i(this.locations.encodeSRGB, srgb ? 1 : 0);
-                const format = image.image.compressed?.format ?? "";
                 gl.uniform1i(this.locations.signed, format.endsWith("_SNORM") ? 1 : 0);
                 gl.uniform1i(this.locations.twoChannel, format.startsWith("BC5") ? 1 : 0);
                 gl.uniform1i(this.locations.normalMap, { opengl: 1, directx: 2 }[normalMap] ?? 0);
+                gl.uniform1i(this.locations.squareRed, squareRed ? 1 : 0);
                 gl.bindVertexArray(this.vertexArray);
                 gl.disable(gl.BLEND);
                 gl.disable(gl.DEPTH_TEST);
@@ -176,10 +233,7 @@ class TextureReader {
             restore(gl.CULL_FACE, saved.cullFace);
             restore(gl.SCISSOR_TEST, saved.scissorTest);
         }
-        if (!bound) {
-            return undefined;
-        }
-        return { width, height, pixels, sourceWidth, sourceHeight };
+        return bound ? pixels : undefined;
     }
 }
 
