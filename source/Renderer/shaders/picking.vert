@@ -28,7 +28,12 @@ vec4 getPosition()
 void main()
 {
     gl_PointSize = 1.0f;
+#ifdef USE_SKINNING
+    // as in primitive.vert: the node transform of a skinned mesh is ignored
+    vec4 pos = getPosition();
+#else
     vec4 pos = u_ModelMatrix * getPosition();
+#endif
 
     gl_Position = u_ViewProjectionMatrix * pos;
 }

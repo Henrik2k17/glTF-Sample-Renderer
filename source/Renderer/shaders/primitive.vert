@@ -116,7 +116,11 @@ vec3 getTangent()
 void main()
 {
     gl_PointSize = 1.0f;
-#ifdef USE_INSTANCING
+#if defined(USE_SKINNING)
+    // The joints place a skinned mesh in the world, its own node transform is ignored
+    mat4 modelMatrix = mat4(1.0);
+    mat4 normalMatrix = mat4(1.0);
+#elif defined(USE_INSTANCING)
     mat4 modelMatrix = a_instance_model_matrix;
     mat4 normalMatrix = transpose(inverse(modelMatrix));
 #else
@@ -124,11 +128,7 @@ void main()
     mat4 normalMatrix = u_NormalMatrix;
 #endif
 
-#ifdef USE_SKINNING
-    vec4 pos = getPosition();
-#else
     vec4 pos = modelMatrix * getPosition();
-#endif
     v_Position = vec3(pos.xyz) / pos.w;
 
 #if DEBUG_VERT == DEBUG_VERT_TANGENT_W
