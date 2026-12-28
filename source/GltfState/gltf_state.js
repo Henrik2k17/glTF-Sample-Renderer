@@ -189,7 +189,7 @@ class GltfState {
             /** Draw MSFS collision gizmos and fade volumes (ASOBO_gizmo_object, ASOBO_fade_object) as wireframes */
             showMsfsColliders: true,
             /** Draw MSFS lights and sky portals as wireframe cones */
-            showMsfsLights: true
+            showMsfsLights: false
         };
 
         // retain a reference to the view with which the state was created, so that it can be validated
