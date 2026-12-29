@@ -94,6 +94,11 @@ class PainterGlbExporter extends GlbExporter {
                 continue;
             }
             const json = { name: node.name, mesh };
+            // the node's place in its MSFS package, to find it again when the names aren't unique
+            if (node.extras?.msfsSource !== undefined) {
+                const { path, index } = node.extras.msfsSource;
+                json.extras = { msfsSource: { path, index } };
+            }
             if (!skinned) {
                 json.matrix = Array.from(node.getRenderedWorldTransform());
             }
