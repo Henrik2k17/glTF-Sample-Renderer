@@ -1,6 +1,7 @@
 import { mat3, mat4, vec3 } from "gl-matrix";
 import { pushAccessor } from "./tangent_workers.js";
 import { gltfBuffer } from "./buffer.js";
+import { gltfSkin } from "./skin.js";
 import { getMeshOptExtensionObject, hasMeshOptCompression } from "./extension_utils.js";
 // WebGL constants as numbers: the lookup tables below are built when the module loads, which can
 // be before webgl.js (GL) is initialized because of circular imports.
@@ -261,11 +262,38 @@ function floatData(gltf, accessor) {
     return new Float32Array(buffer);
 }
 
+/** The lowest node that all nodes are or hang below, undefined if they have none in common. */
+function commonAncestor(parents, nodes) {
+    const pathTo = (node) => {
+        const path = [];
+        for (; node !== undefined; node = parents.get(node)) {
+            path.push(node);
+        }
+        return path;
+    };
+    return nodes.slice(1).reduce((common, node) => {
+        const path = new Set(pathTo(node));
+        return common.filter((entry) => path.has(entry));
+    }, pathTo(nodes[0]))[0];
+}
+
 /**
- * Skinned vertices are compiled in the space of the skeleton root's parent node (rest pose),
- * i.e. with inverse(world(parent of skin.skeleton)) * world(mesh node) applied, while glTF
- * skinning (and the unchanged inverse bind matrices) expects the mesh's own space. Moves
- * positions, normals and tangents back with the inverse of that transform.
+ * World transform (rest pose) of the space the package builder compiles a skin's vertices in: that
+ * of the parent of the joints' lowest common ancestor. skin.skeleton doesn't matter: the 3ds Max
+ * exporter sets it to the only root joint, where both are the same, Blender exports leave it out or
+ * name the armature. Joints without a common ancestor in their file use the file's root; in
+ * a merged glTF the node the file is attached to is their common ancestor then
+ * (extras.msfsJointsAtFileRoot).
+ */
+function compiledSkinSpace(skin, { world, parents }) {
+    const ancestor = commonAncestor(parents, skin.joints);
+    const space = skin.extras?.msfsJointsAtFileRoot ? ancestor : parents.get(ancestor);
+    return space === undefined ? mat4.create() : world(space);
+}
+
+/**
+ * Skinned vertices are compiled in the space of their skeleton (see compiledSkinSpace), while the
+ * mesh's own space is expected here. Moves positions, normals and tangents to that space.
  */
 function toMeshSpace(gltf, primitive, inverseWorld, done) {
     const normalMatrix = mat3.normalFromMat4(mat3.create(), inverseWorld);
@@ -324,7 +352,7 @@ function decodeMsfsCompiledGeometry(gltf) {
     };
 
     // Skinned meshes and the node that uses them (see toMeshSpace)
-    const { world, parents } = restWorldTransforms(gltf);
+    const transforms = restWorldTransforms(gltf);
     const skinnedMeshNodes = new Map();
     gltf.nodes.forEach((node, index) => {
         if (
@@ -343,13 +371,9 @@ function decodeMsfsCompiledGeometry(gltf) {
         const skinnedNode = skinnedMeshNodes.get(meshIndex);
         let inverseWorld = undefined;
         if (skinnedNode !== undefined) {
-            // compiled space -> mesh space: inverse(world(mesh node)) * world(skeleton root's parent)
             const skin = gltf.skins[gltf.nodes[skinnedNode].skin];
-            const skeletonParent = parents.get(skin?.skeleton ?? skin?.joints?.[0]);
-            inverseWorld = mat4.invert(mat4.create(), world(skinnedNode));
-            if (skeletonParent !== undefined) {
-                mat4.multiply(inverseWorld, inverseWorld, world(skeletonParent));
-            }
+            inverseWorld = mat4.invert(mat4.create(), transforms.world(skinnedNode));
+            mat4.multiply(inverseWorld, inverseWorld, compiledSkinSpace(skin, transforms));
         }
         for (const primitive of mesh.primitives) {
             const range = primitive.extras?.ASOBO_primitive;
@@ -379,50 +403,77 @@ function decodeMsfsCompiledGeometry(gltf) {
     return true;
 }
 
+/** Binds a skin to the rest pose, for a mesh node with the world transform meshWorld. */
+function bindToRestPose(gltf, skin, meshWorld, world) {
+    const data = new Float32Array(skin.joints.length * 16);
+    const matrix = mat4.create();
+    skin.joints.forEach((joint, i) => {
+        mat4.invert(matrix, world(joint));
+        mat4.multiply(matrix, matrix, meshWorld);
+        data.set(matrix, i * 16);
+    });
+    skin.inverseBindMatrices = pushAccessor(gltf, data, "MAT4", FLOAT, undefined);
+}
+
+/** Whether all joints but the first are bound to the rest pose, for a mesh node at meshWorld. */
+function isBoundToRestPose(gltf, skin, meshWorld, world) {
+    if (skin.inverseBindMatrices === undefined) {
+        return true;
+    }
+    const matrices = gltf.accessors[skin.inverseBindMatrices].getDeinterlacedView(gltf);
+    const matrix = mat4.create();
+    return skin.joints.every((joint, i) => {
+        mat4.multiply(matrix, world(joint), matrices.subarray(i * 16, i * 16 + 16));
+        return i === 0 || matrix.every((value, k) => Math.abs(value - meshWorld[k]) < 1e-3);
+    });
+}
+
 /**
  * Skins of MSFS exports bind to the rest pose: the package builder compiles skinned vertices from
  * the unskinned rest geometry and ignores the inverse bind matrices. Those don't always match:
  * the Babylon.js 3ds Max exporter writes a wrong inverse bind matrix for the skeleton root (the
  * first joint), which moves its vertices away from the mesh (e.g. 3.9 m on the A32X flaps).
- * Rebuilds every skin's inverse bind matrices as inverse(rest world(joint)) * rest world(mesh
- * node), which leaves the other joints unchanged. Call after decodeMsfsCompiledGeometry.
- * @returns {number} the number of joints whose inverse bind matrix changed
+ * Rebuilds the inverse bind matrices as inverse(rest world(joint)) * rest world(mesh node).
+ * - Compiled: the vertices are in the space of their own mesh node (toMeshSpace), so mesh nodes
+ *   sharing a skin (Blender: one skin per armature) get one each per transform.
+ * - Not compiled: only skins whose other joints already match a mesh node this way; others were
+ *   written by an exporter without that error.
+ * Call after decodeMsfsCompiledGeometry.
  */
 function rebindMsfsSkins(gltf) {
-    if (!gltf.skins?.length) {
-        return 0;
-    }
     const { world } = restWorldTransforms(gltf);
-    const meshNodes = new Map(); // skin index -> first mesh node using it
+    const meshNodes = new Map(); // skin index -> mesh nodes using it
     gltf.nodes.forEach((node, index) => {
-        if (node.skin !== undefined && node.mesh !== undefined && !meshNodes.has(node.skin)) {
-            meshNodes.set(node.skin, index);
+        if (node.skin !== undefined && node.mesh !== undefined) {
+            meshNodes.set(node.skin, [...(meshNodes.get(node.skin) ?? []), index]);
         }
     });
-    let changed = 0;
-    gltf.skins.forEach((skin, skinIndex) => {
-        const meshNode = meshNodes.get(skinIndex);
-        if (meshNode === undefined || skin.joints.length === 0) {
-            return;
-        }
-        const old =
-            skin.inverseBindMatrices !== undefined
-                ? gltf.accessors[skin.inverseBindMatrices].getDeinterlacedView(gltf)
-                : undefined;
-        const data = new Float32Array(skin.joints.length * 16);
-        const matrix = mat4.create();
-        skin.joints.forEach((joint, i) => {
-            mat4.invert(matrix, world(joint));
-            mat4.multiply(matrix, matrix, world(meshNode));
-            data.set(matrix, i * 16);
-            const before = old?.subarray(i * 16, i * 16 + 16);
-            if (before === undefined || matrix.some((value, k) => Math.abs(value - before[k]) > 1e-3)) {
-                changed++;
+    for (const [skinIndex, nodes] of meshNodes) {
+        const skin = gltf.skins[skinIndex];
+        if (!isMsfsCompiledMesh(gltf, gltf.meshes[gltf.nodes[nodes[0]].mesh])) {
+            const match = nodes.find((node) => isBoundToRestPose(gltf, skin, world(node), world));
+            if (match !== undefined) {
+                bindToRestPose(gltf, skin, world(match), world);
             }
-        });
-        skin.inverseBindMatrices = pushAccessor(gltf, data, "MAT4", FLOAT, undefined);
-    });
-    return changed;
+            continue;
+        }
+        const bound = []; // skins per mesh node transform
+        for (const node of nodes) {
+            const meshWorld = world(node);
+            let entry = bound.find((other) => mat4.exactEquals(other.meshWorld, meshWorld));
+            if (entry === undefined) {
+                entry = { meshWorld, index: skinIndex };
+                if (bound.length > 0) {
+                    const { name, joints, skeleton, extras } = skin;
+                    const copy = Object.assign(new gltfSkin(), { name, joints, skeleton, extras });
+                    entry.index = gltf.skins.push(copy) - 1;
+                }
+                bindToRestPose(gltf, gltf.skins[entry.index], meshWorld, world);
+                bound.push(entry);
+            }
+            gltf.nodes[node].skin = entry.index;
+        }
+    }
 }
 
 export {
