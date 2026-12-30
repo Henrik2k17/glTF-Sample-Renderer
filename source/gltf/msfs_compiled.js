@@ -292,6 +292,36 @@ function compiledSkinSpace(skin, { world, parents }) {
 }
 
 /**
+ * The joints the vertices of a compiled skin refer to. The package builder doesn't use the order of
+ * skin.joints: it walks down from the joints' common ancestor (or the file's root, see
+ * compiledSkinSpace), children in the order of skin.joints, and also counts the nodes on the way
+ * that are no joints. With a joint as the only root (3ds Max) that is skin.joints as it is; a
+ * Blender armature with several root bones comes first and moves every index by one.
+ */
+function compiledSkinJoints(gltf, skin, parents) {
+    const ancestor = commonAncestor(parents, skin.joints);
+    const order = new Map(); // node -> first position in skin.joints of it and what is below
+    skin.joints.forEach((joint, i) => {
+        for (let node = joint; node !== undefined && !order.has(node); node = parents.get(node)) {
+            order.set(node, i);
+            if (node === ancestor) {
+                break;
+            }
+        }
+    });
+    const walk = (nodes) =>
+        nodes
+            .filter((node) => order.has(node))
+            .sort((a, b) => order.get(a) - order.get(b))
+            .flatMap((node) => [node, ...walk(gltf.nodes[node].children ?? [])]);
+    if (ancestor !== undefined) {
+        return walk([ancestor]);
+    }
+    const joints = walk([...order.keys()].filter((node) => !parents.has(node)));
+    return [joints[0], ...joints]; // the file's root is no node; no vertex is bound to it
+}
+
+/**
  * Skinned vertices are compiled in the space of their skeleton (see compiledSkinSpace), while the
  * mesh's own space is expected here. Moves positions, normals and tangents to that space.
  */
@@ -436,12 +466,13 @@ function isBoundToRestPose(gltf, skin, meshWorld, world) {
  * Rebuilds the inverse bind matrices as inverse(rest world(joint)) * rest world(mesh node).
  * - Compiled: the vertices are in the space of their own mesh node (toMeshSpace), so mesh nodes
  *   sharing a skin (Blender: one skin per armature) get one each per transform.
+ *   Their joints are listed as the vertices refer to them (compiledSkinJoints).
  * - Not compiled: only skins whose other joints already match a mesh node this way; others were
  *   written by an exporter without that error.
  * Call after decodeMsfsCompiledGeometry.
  */
 function rebindMsfsSkins(gltf) {
-    const { world } = restWorldTransforms(gltf);
+    const { world, parents } = restWorldTransforms(gltf);
     const meshNodes = new Map(); // skin index -> mesh nodes using it
     gltf.nodes.forEach((node, index) => {
         if (node.skin !== undefined && node.mesh !== undefined) {
@@ -457,6 +488,7 @@ function rebindMsfsSkins(gltf) {
             }
             continue;
         }
+        skin.joints = compiledSkinJoints(gltf, skin, parents);
         const bound = []; // skins per mesh node transform
         for (const node of nodes) {
             const meshWorld = world(node);
