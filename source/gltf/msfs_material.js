@@ -285,6 +285,11 @@ function initMsfsMaterial(material, gltf) {
         true,
         "MSFS_EXTRA_OCCLUSION_MAP 1"
     );
+    // An image the package builder hasn't compiled yet, used by a compiled glTF (the sources of a
+    // livery): its occlusion isn't stored as a square root (marked by the viewer).
+    const imageOf = (textureIndex) => gltf.images[gltf.textures[textureIndex]?.source];
+    const isUncompiled = (image) => image?.extras?.msfsUncompiled === true;
+
     // Compiled packages point the occlusion texture at the extra occlusion map (stored as
     // sqrt(AO)); the shader then reads it once and squares it (see pbr.frag). For any other
     // glTF with the same map in both slots that is what multiplying the two gave before.
@@ -295,17 +300,23 @@ function initMsfsMaterial(material, gltf) {
         (material.occlusionTexture?.texCoord ?? 0) === (extraJson?.texCoord ?? 0)
     ) {
         material.defines.push("MSFS_OCCLUSION_IS_EXTRA 1");
+        if (isUncompiled(imageOf(extraJson?.index))) {
+            material.defines.push("MSFS_EXTRA_OCCLUSION_LINEAR 1");
+        }
     }
 
     // Compiled (KTX2) packages drop the occlusion texture: the sim takes AO from the comp map's
     // red channel, which the package builder stores as sqrt(AO) and the shader squares (shader
     // pack, ph_base_gbuffer). Source glTFs carry the comp map in the occlusion slot instead.
-    const compImage = gltf.images[gltf.textures[material.pbrMetallicRoughness?.metallicRoughnessTexture?.index]?.source];
+    const compImage = imageOf(material.pbrMetallicRoughness?.metallicRoughnessTexture?.index);
     if (
-        compImage?.image?.compressed?.container === "ktx2" &&
+        (compImage?.image?.compressed?.container === "ktx2" || isUncompiled(compImage)) &&
         (material.occlusionTexture === undefined || material.defines.includes("MSFS_OCCLUSION_IS_EXTRA 1"))
     ) {
         material.defines.push("MSFS_COMP_OCCLUSION 1");
+        if (isUncompiled(compImage)) {
+            material.defines.push("MSFS_COMP_OCCLUSION_LINEAR 1");
+        }
         // full strength unless ASOBO_occlusion_strength says otherwise (no occlusion texture to
         // carry glTF's strength)
         if (material.occlusionTexture === undefined) {

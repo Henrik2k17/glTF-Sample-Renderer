@@ -550,7 +550,9 @@ class PainterGlbExporter extends GlbExporter {
         const decal = material.msfs?.decalFactors; // colour, normal, emissive
         // Compiled packages: occlusion comes with the comp map (see initMsfsMaterial)
         const hasCompOcclusion = material.defines.includes("MSFS_COMP_OCCLUSION 1");
-        const compConversion = hasCompOcclusion ? "squareRed" : "opaque";
+        const isSquareRoot =
+            hasCompOcclusion && !material.defines.includes("MSFS_COMP_OCCLUSION_LINEAR 1");
+        const compConversion = isSquareRoot ? "squareRed" : "opaque";
         const emissive = restValue(material, "emissiveFactor");
         const brightest = Math.max(1, ...emissive);
         const normalConversion = this.normalMapConversion(material);

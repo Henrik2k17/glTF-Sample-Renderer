@@ -234,9 +234,11 @@ void main()
     ao = texture(u_OcclusionSampler,  getOcclusionUV()).r;
 #endif
 #if defined(MSFS_COMP_OCCLUSION) && defined(HAS_METALLIC_ROUGHNESS_MAP)
-    // compiled packages: the comp map's red channel holds sqrt(AO)
+    // compiled packages: the comp map's red channel holds sqrt(AO), that of a source image AO
     ao = texture(u_MetallicRoughnessSampler, getMetallicRoughnessUV()).r;
+#ifndef MSFS_COMP_OCCLUSION_LINEAR
     ao *= ao;
+#endif
 #endif
 #if defined(MSFS_DETAIL_MAP) && defined(MSFS_DETAIL_COMP_MAP)
     ao = applyMsfsDetailComp(vec3(ao, 0.0, 0.0)).r;
@@ -244,7 +246,7 @@ void main()
 #ifdef MSFS_EXTRA_OCCLUSION_MAP
     // ASOBO_extra_occlusion: a second occlusion map, usually on UV2
     float msfsExtraOcclusion = texture(u_MsfsExtraOcclusionSampler, getTexcoord(u_MsfsExtraOcclusionUVSet)).r;
-#ifdef MSFS_OCCLUSION_IS_EXTRA
+#if defined(MSFS_OCCLUSION_IS_EXTRA) && !defined(MSFS_EXTRA_OCCLUSION_LINEAR)
     // Compiled packages: the builder stores the extra occlusion map as sqrt(AO) and points the
     // occlusion texture at it too; read once and square, the base occlusion counts as 1
     // (the source's comp map red channel).
