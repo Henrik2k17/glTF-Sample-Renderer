@@ -12,13 +12,15 @@ class gltfLoader {
     /**
      * @param {String} [tangentWorkerUrl] URL of tangent.worker.js; when set, missing tangents
      * are generated in web workers instead of on the main thread during initGl.
+     * @param {Boolean} [uploadImages] false: only the images' sizes and formats are read
      */
     static async load(
         gltf,
         webGlContext,
         appendix = undefined,
         allowResourceAbsolutePath = true,
-        tangentWorkerUrl = undefined
+        tangentWorkerUrl = undefined,
+        uploadImages = true
     ) {
         const buffers = gltfLoader.getBuffers(appendix);
         const additionalFiles = gltfLoader.getAdditionalFiles(appendix);
@@ -56,7 +58,7 @@ class gltfLoader {
 
         await Promise.all([buffersPromise, imagesPromise, tangentsPromise]);
         const result = gltf.initGl(webGlContext);
-        if (gltf.deferImageData) {
+        if (gltf.deferImageData && uploadImages) {
             await gltfLoader.uploadDeferredImages(gltf, webGlContext);
         }
         return result;

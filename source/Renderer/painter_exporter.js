@@ -29,6 +29,8 @@ import { moveToUVTile, triangleList, udimToTile } from "./uv_tiles.js";
 // - Compiled MSFS packages store occlusion as a square root in the comp map's red channel.
 // - Several materials can become the tiles of one UDIM texture set. glTF can't describe that, so
 //   the UDIM's material carries the original ones as extras for the Painter plugin.
+// A lower LOD of the model is written like the model itself, but its materials get the names they
+// have there (option "reference"), and its textures are empty: only their names matter.
 // Texture sets are identified by name: identical materials (packages repeat them per model) are
 // merged and the other names made unique, in characters Painter keeps.
 
@@ -62,6 +64,10 @@ function materialKind({ alphaMode, alphaCutoff, extras }) {
         ? "transparent"
         : `decal, color ${Number(decal.color.toFixed(3))}, normal ${Number(decal.normal.toFixed(3))}`;
 }
+
+/** Files the textures of an exported material came from. */
+const textureNames = ({ extras }) =>
+    Object.values(extras?.msfsTextures ?? {}).filter((name) => typeof name === "string");
 
 class PainterGlbExporter extends GlbExporter {
     constructor(gltf, options) {
@@ -121,21 +127,25 @@ class PainterGlbExporter extends GlbExporter {
 
     /**
      * What the export would contain, without reading geometry or textures.
-     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[], indices: number[]}[]}}
-     *   kind: how the material is blended. A texture set has one shader, so only materials of the
+     * @returns {{triangles: number, materials: {name: string, sourceName: string, kind: string, textures: string[], indices: number[]}[]}}
+     *   sourceName: the name in the glTF, which several can have. kind: how the material is blended. A texture set has one shader, so only materials of the
      *   same kind can share a UDIM. indices: the glTF's materials, identical ones become one.
      */
     summarize() {
         const triangles = this.writeMaterials();
         const sources = [...this.materialMap];
-        const materials = this.json.materials.map((material, written) => ({
-            name: material.name,
-            kind: materialKind(material),
-            textures: Object.values(material.extras?.msfsTextures ?? {}).filter(
-                (name) => typeof name === "string"
-            ),
-            indices: sources.filter(([, index]) => index === written).map(([source]) => source)
-        }));
+        const materials = this.json.materials.map((material, written) => {
+            const indices = sources
+                .filter(([, index]) => index === written)
+                .map(([source]) => source);
+            return {
+                name: material.name,
+                sourceName: this.gltf.materials[indices[0]].name,
+                kind: materialKind(material),
+                textures: textureNames(material),
+                indices
+            };
+        });
         return { triangles, materials };
     }
 
@@ -237,7 +247,11 @@ class PainterGlbExporter extends GlbExporter {
      */
     placeInUdims(udims) {
         const materials = this.json.materials;
-        const indexByName = new Map(materials.map((material, i) => [material.name, i]));
+        // several with the same name only in a lower LOD, see nameLikeReference
+        const indicesByName = new Map();
+        materials.forEach(({ name }, i) =>
+            indicesByName.set(name, [...(indicesByName.get(name) ?? []), i])
+        );
         this.placements = materials.map((material) => ({
             json: material,
             tile: [0, 0],
@@ -245,30 +259,33 @@ class PainterGlbExporter extends GlbExporter {
         }));
         const udimMaterials = [];
         for (const { name, tiles } of udims) {
-            const members = tiles.filter(({ material }) => indexByName.has(material));
+            const members = tiles.filter(({ material }) => indicesByName.has(material));
             if (members.length === 0) {
                 continue;
             }
-            const first = materials[indexByName.get(members[0].material)];
+            const first = materials[indicesByName.get(members[0].material)[0]];
             const json = {
                 name,
                 alphaMode: first.alphaMode,
                 alphaCutoff: first.alphaCutoff,
-                doubleSided: members.some(
-                    ({ material }) => materials[indexByName.get(material)].doubleSided
+                doubleSided: members.some(({ material }) =>
+                    indicesByName.get(material).some((index) => materials[index].doubleSided)
                 ),
                 extras: { ...first.extras, msfsTextures: undefined, msfsTiles: [] }
             };
             for (const { udim, material } of members) {
-                const placement = this.placements[indexByName.get(material)];
-                if (materialKind(placement.json) !== materialKind(first)) {
+                const indices = indicesByName.get(material);
+                const original = materials[indices[0]];
+                if (materialKind(original) !== materialKind(first)) {
                     throw new Error(
-                        `UDIM "${name}": ${material} (${materialKind(placement.json)}) and ${first.name} (${materialKind(first)}) are blended differently and need separate UDIMs.`
+                        `UDIM "${name}": ${material} (${materialKind(original)}) and ${first.name} (${materialKind(first)}) are blended differently and need separate UDIMs.`
                     );
                 }
-                json.extras.msfsTiles.push({ udim, material: placement.json });
-                placement.json = json;
-                placement.tile = udimToTile(udim);
+                json.extras.msfsTiles.push({ udim, material: original });
+                for (const index of indices) {
+                    this.placements[index].json = json;
+                    this.placements[index].tile = udimToTile(udim);
+                }
             }
             udimMaterials.push(json);
         }
@@ -277,7 +294,9 @@ class PainterGlbExporter extends GlbExporter {
             ...materials.filter((_, i) => !members.has(this.placements[i])),
             ...udimMaterials
         ];
-        this.nameMaterials();
+        if (this.options.reference === undefined) {
+            this.nameMaterials();
+        }
         this.placements.forEach((placement) => {
             placement.index = this.json.materials.indexOf(placement.json);
         });
@@ -597,7 +616,8 @@ class PainterGlbExporter extends GlbExporter {
     /** Unique names, also when compared without case: Painter names exported files after them. */
     nameMaterials() {
         const used = new Set();
-        for (const material of this.json.materials) {
+        const unnamed = this.nameLikeReference(used);
+        for (const material of unnamed) {
             const base = (material.name ?? "").replace(/[^\w .-]/g, "_").trim() || "Material";
             let name = base;
             for (let i = 2; used.has(name.toLowerCase()); i++) {
@@ -606,6 +626,30 @@ class PainterGlbExporter extends GlbExporter {
             used.add(name.toLowerCase());
             material.name = name;
         }
+    }
+
+    /**
+     * Gives the materials the names they have in the export of the model itself (see summarize).
+     * Those that only differ in what the reference doesn't tell get the same one.
+     * @param {Set<string>} used gets the names of the reference, lower case
+     * @returns {object[]} the materials it doesn't have
+     */
+    nameLikeReference(used) {
+        const reference = this.options.reference ?? [];
+        reference.forEach(({ name }) => used.add(name.toLowerCase()));
+        return this.json.materials.filter((material) => {
+            const textures = textureNames(material);
+            const candidates = reference.filter(
+                ({ sourceName, kind, textures: [baseColor] }) =>
+                    sourceName === material.name &&
+                    kind === materialKind(material) &&
+                    baseColor === textures[0]
+            );
+            const isSame = (other) => other.textures.join() === textures.join();
+            const match = candidates.find(isSame) ?? candidates[0];
+            material.name = match?.name ?? material.name;
+            return match === undefined;
+        });
     }
 
     readImage(textureIndex, maxSize, conversion) {

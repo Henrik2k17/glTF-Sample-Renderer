@@ -60,9 +60,16 @@ class ResourceLoader {
      * @param {(String | ArrayBuffer | File)} gltfFile the .gltf or .glb file either as path or as preloaded resource. In node.js environments, only ArrayBuffer types are accepted.
      * @param {File[]} [externalFiles] additional files containing resources that are referenced in the gltf
      * @param {Boolean} allowResourceAbsolutePath whether to allow absolute paths for images/buffers.
+     * @param {Object} [options]
+     * @param {Boolean} [options.textures] false: only find out which images exist, e.g. to export the geometry
      * @returns {Promise} a promise that fulfills when the gltf file was loaded
      */
-    async loadGltf(gltfFile, externalFiles, allowResourceAbsolutePath = true) {
+    async loadGltf(
+        gltfFile,
+        externalFiles,
+        allowResourceAbsolutePath = true,
+        { textures = true } = {}
+    ) {
         let isGlb = undefined;
         let buffers = undefined;
         let json = undefined;
@@ -135,7 +142,8 @@ class ResourceLoader {
             this.view.context,
             buffers,
             allowResourceAbsolutePath,
-            `${this.libPath}tangent.worker.js`
+            `${this.libPath}tangent.worker.js`,
+            textures
         );
 
         return gltf;

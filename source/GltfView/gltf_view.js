@@ -114,12 +114,16 @@ class GltfView {
      * @param {({done, total}) => void} [options.onProgress] Called per written texture.
      * @param {{name: string, tiles: {udim: number, material: string}[]}[]} [options.udims]
      *   Materials to combine into UDIM texture sets, by their name in summarizePainterGlb.
+     * @param {object[]} [options.reference] For a lower LOD of a model: the materials of the
+     *   model's own summarizePainterGlb, whose names are used. The textures are left empty.
      * @returns {Promise<{blob: Blob, warnings: string[]}>}
      */
     async exportPainterGlb(state, options = {}) {
         const exporter = new PainterGlbExporter(state.gltf, {
             ...this.exportOptions(state, options),
-            udims: options.udims
+            udims: options.udims,
+            reference: options.reference,
+            emptyTextures: options.reference !== undefined
         });
         return await exporter.export();
     }
@@ -127,7 +131,7 @@ class GltfView {
     /**
      * What exportPainterGlb would export.
      * @param {GltfState} state
-     * @returns {{triangles: number, materials: {name: string, kind: string, textures: string[], indices: number[]}[]}}
+     * @returns {{triangles: number, materials: {name: string, sourceName: string, kind: string, textures: string[], indices: number[]}[]}}
      *   One texture set per material; only materials of the same kind can share a UDIM. indices:
      *   the glTF's materials it stands for.
      */
@@ -334,6 +338,20 @@ class GltfView {
             opaqueMaterialsCount: opaqueMaterials.length,
             transparentMaterialsCount: transparentMaterials.length
         };
+    }
+
+    /**
+     * Puts the nodes of the state's glTF where its active animations take them, for a glTF that
+     * is not drawn but e.g. exported.
+     * @param {GltfState} state
+     */
+    applyPose(state) {
+        this._animate(state);
+        for (const node of state.gltf.nodes) {
+            // frames of another glTF drawn since it was loaded have reset the flags
+            node.animatedPropertyObjects.translation.dirty = true;
+        }
+        state.gltf.scenes[state.sceneIndex].applyTransformHierarchy(state.gltf);
     }
 
     _animate(state) {

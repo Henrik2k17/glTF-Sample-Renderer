@@ -150,6 +150,7 @@ class GlbExporter {
      * @param {(material) => number} [options.emissiveStrength] Extra emissive factor per material.
      * @param {(animationIndex) => object} [options.animationExtras] Extras of an exported animation.
      * @param {({done, total}) => void} [options.onProgress] Called per written texture.
+     * @param {boolean} [options.emptyTextures] Write 1 x 1 pixel for each texture.
      */
     constructor(gltf, options) {
         this.gltf = gltf;
@@ -679,6 +680,9 @@ class GlbExporter {
 
     /** A texture's pixels as they are stored in the export, undefined if not readable. */
     readImage(textureIndex, maxSize, conversion) {
+        if (this.options.emptyTextures) {
+            return { width: 1, height: 1, pixels: new Uint8ClampedArray(4).fill(255) };
+        }
         return this.options.readTexture(textureIndex, maxSize, conversion);
     }
 
