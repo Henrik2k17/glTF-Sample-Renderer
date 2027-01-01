@@ -69,6 +69,9 @@ class GltfState {
         /** Indices of materials whose primitives are drawn with the highlight tint, e.g. in a material debugger */
         this.highlightedMaterialIndices = new Set();
 
+        /** Lines drawn over the scene, fainter where hidden: [{ color: [r, g, b], positions: Float32Array }], world space */
+        this.overlayLines = [];
+
         /** Node index -> factor the emissive of the node's primitives is multiplied with (1 when not set) */
         this.nodeEmissiveScales = new Map();
 

@@ -1,3 +1,4 @@
+import { vec3 } from "gl-matrix";
 import { GltfState } from "../GltfState/gltf_state.js";
 import { gltfRenderer } from "../Renderer/renderer.js";
 import { GL } from "../Renderer/webgl.js";
@@ -7,10 +8,12 @@ import { FrameProfiler } from "../Renderer/frame_profiler.js";
 import { gltfMaterial } from "../gltf/material.js";
 import { addAnimatedMsfsMaterialExtensions } from "../gltf/msfs_material.js";
 import { gltfLoader } from "../ResourceLoader/loader.js";
-import { GlbExporter } from "../Renderer/gltf_exporter.js";
+import { GlbExporter, readAccessor } from "../Renderer/gltf_exporter.js";
 import { CompiledTextureExporter } from "../Renderer/compiled_texture_exporter.js";
 import { PainterGlbExporter } from "../Renderer/painter_exporter.js";
+import { triangleList } from "../Renderer/uv_tiles.js";
 import { getMsfsEmissiveMultiplier } from "../gltf/msfs.js";
+import { loadedTriangles, setTriangles } from "../gltf/mesh_editing.js";
 
 /**
  * GltfView represents a view on a gltf, e.g. in a canvas
@@ -139,6 +142,63 @@ class GltfView {
         return new PainterGlbExporter(state.gltf, this.exportOptions(state)).summarize();
     }
 
+    /**
+     * Reads a primitive as it was loaded, i.e. with the triangles setTriangles has removed.
+     * @param {GltfState} state
+     * @param {gltfPrimitive} primitive
+     * @returns {{triangles: Uint32Array, uvs: Float32Array | undefined}} vertex indices of its
+     *   triangles and the first UV set
+     */
+    readTriangles(state, primitive) {
+        const { accessors } = state.gltf;
+        const { indices, mode } = loadedTriangles(primitive);
+        const { POSITION, TEXCOORD_0 } = primitive.attributes;
+        const list =
+            indices !== undefined
+                ? readAccessor(state.gltf, accessors[indices], false)
+                : Uint32Array.from({ length: accessors[POSITION].count }, (_, i) => i);
+        return {
+            triangles: Uint32Array.from(triangleList(list, mode)),
+            uvs:
+                TEXCOORD_0 !== undefined
+                    ? readAccessor(state.gltf, accessors[TEXCOORD_0], true)
+                    : undefined
+        };
+    }
+
+    /**
+     * Vertex positions of a node's primitive in world space, in the pose shown.
+     * @returns {Float32Array}
+     */
+    readWorldPositions(state, node, primitive) {
+        const exporter = new PainterGlbExporter(state.gltf, {});
+        const { positions, matrix } = exporter.placedPositions(node, primitive);
+        const world = Float32Array.from(positions);
+        for (let i = 0; i < world.length; i += 3) {
+            const position = world.subarray(i, i + 3);
+            vec3.transformMat4(position, position, matrix);
+        }
+        return world;
+    }
+
+    /**
+     * Draws and exports only some triangles of a node's primitive. Other nodes with the same mesh
+     * are not changed.
+     * @param {GltfState} state
+     * @param {gltfNode} node
+     * @param {number} primitiveIndex
+     * @param {Uint32Array} [triangles] of those from readTriangles; undefined: all
+     */
+    setTriangles(state, node, primitiveIndex, triangles) {
+        setTriangles(this.context, state.gltf, node, primitiveIndex, triangles);
+        this.updateDrawables(state);
+    }
+
+    /** Has to be called when nodes got another mesh or none. */
+    updateDrawables(state) {
+        state.materialsVersion = (state.materialsVersion ?? 0) + 1;
+    }
+
     /** Options of a GlbExporter for what the state shows. */
     exportOptions(state, { maxTextureSize = 0, onProgress, animationExtras } = {}) {
         const gltf = state.gltf;
@@ -185,7 +245,7 @@ class GltfView {
         addAnimatedMsfsMaterialExtensions(gltf);
         material.initGl(gltf, this.context);
         await gltfLoader.uploadDeferredImages(gltf, this.context);
-        state.materialsVersion = (state.materialsVersion ?? 0) + 1;
+        this.updateDrawables(state);
     }
 
     /**

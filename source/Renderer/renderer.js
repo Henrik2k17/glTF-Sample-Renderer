@@ -130,6 +130,7 @@ class gltfRenderer {
         this.passDefines = new Map();
         this.frameDefines = undefined;
         this.vertexArrayOwners = []; // primitives holding vertex arrays
+        this.overlayLineBuffers = new Map(); // positions -> buffer, see drawOverlayLines
         this.passId = 0;
         this.currentProgram = undefined;
         this.drawState = {};
@@ -684,21 +685,30 @@ class gltfRenderer {
         this.msfsSamplerUnits.push(unit);
     }
 
-    // MSFS collision gizmos, fade volumes and lights as wireframes (see msfs_helpers.js): faint
-    // where hidden behind geometry, solid where visible.
-    drawMsfsHelpers(state) {
+    /** MSFS collision gizmos, fade volumes and lights as wireframes (see msfs_helpers.js). */
+    msfsHelperLines(state) {
         const params = state.renderingParameters;
         if (!params.showMsfsColliders && !params.showMsfsLights) {
-            return;
+            return [];
         }
         const extents = state.userCamera.sceneExtents;
         const sceneSize = vec3.distance(extents.min, extents.max);
-        const groups = buildMsfsHelperLines(state.gltf, state.sceneIndex, {
+        return buildMsfsHelperLines(state.gltf, state.sceneIndex, {
             colliders: params.showMsfsColliders,
             lights: params.showMsfsLights,
             size: Number.isFinite(sceneSize) && sceneSize > 0 ? Math.min(Math.max(sceneSize * 0.05, 0.25), 2) : 0.5
         });
+    }
+
+    releaseOverlayLines() {
+        this.overlayLineBuffers.forEach((buffer) => this.webGl.context.deleteBuffer(buffer));
+        this.overlayLineBuffers.clear();
+    }
+
+    /** Draws lines over the scene: faint where hidden behind geometry, solid where visible. */
+    drawOverlayLines(groups) {
         if (groups.length === 0) {
+            this.releaseOverlayLines();
             return;
         }
         const gl = this.webGl.context;
@@ -712,10 +722,18 @@ class gltfRenderer {
         if (location === null) {
             return;
         }
-        if (this.msfsHelperBuffer === undefined) {
-            this.msfsHelperBuffer = gl.createBuffer();
+        // Lines that stay the same are uploaded only once
+        const buffers = new Map();
+        for (const { positions } of groups) {
+            const buffer = this.overlayLineBuffers.get(positions) ?? gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+            if (!this.overlayLineBuffers.delete(positions)) {
+                gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+            }
+            buffers.set(positions, buffer);
         }
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.msfsHelperBuffer);
+        this.releaseOverlayLines();
+        this.overlayLineBuffers = buffers;
         // Earlier passes can leave attribute arrays enabled without data for this draw.
         for (let i = 0; i < gl.getParameter(GL.MAX_VERTEX_ATTRIBS); i++) {
             if (gl.getVertexAttrib(i, GL.VERTEX_ATTRIB_ARRAY_ENABLED)) {
@@ -733,7 +751,7 @@ class gltfRenderer {
             gl.depthFunc(depthFunc);
             for (const { color, positions } of groups) {
                 this.shader.updateUniform("u_Color", vec4.fromValues(color[0], color[1], color[2], alpha));
-                gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STREAM_DRAW);
+                gl.bindBuffer(gl.ARRAY_BUFFER, buffers.get(positions));
                 gl.vertexAttribPointer(location, 3, GL.FLOAT, false, 0, 0);
                 gl.drawArrays(GL.LINES, 0, positions.length / 3);
             }
@@ -767,8 +785,11 @@ class gltfRenderer {
         this.webGl.setSamplerUniform(location, textureUnit);
     }
 
-    /** MSFS helper geometry, hidden materials and, while materials are isolated, all other materials are hidden. */
+    /** MSFS helper geometry, hidden materials, primitives whose triangles were all removed and, while materials are isolated, all other materials are hidden. */
     isHiddenPrimitive(state, primitive, msfsInvisible = true) {
+        if (state.gltf.accessors[primitive.indices]?.count === 0) {
+            return true;
+        }
         if (state.hiddenMaterialIndices?.has(primitive.material)) {
             return true;
         }
@@ -1476,7 +1497,7 @@ class gltfRenderer {
         this.endPass();
         profiler?.time("draw", drawStart);
         profileStart = profiler?.now();
-        this.drawMsfsHelpers(state);
+        this.drawOverlayLines([...this.msfsHelperLines(state), ...state.overlayLines]);
         profiler?.time("helpers", profileStart);
 
         // Handle selection
