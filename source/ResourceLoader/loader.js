@@ -6,6 +6,7 @@ import {
 } from "../gltf/msfs_compiled.js";
 import { isMsfsAsset } from "../gltf/msfs.js";
 import { addAnimatedMsfsMaterialExtensions } from "../gltf/msfs_material.js";
+import { shareTextures } from "../gltf/shared_textures.js";
 import { gltfWebGl } from "../Renderer/webgl.js";
 
 class gltfLoader {
@@ -13,6 +14,7 @@ class gltfLoader {
      * @param {String} [tangentWorkerUrl] URL of tangent.worker.js; when set, missing tangents
      * are generated in web workers instead of on the main thread during initGl.
      * @param {Boolean} [uploadImages] false: only the images' sizes and formats are read
+     * @param {glTF} [texturesOf] its textures are used for the same files, see shareTextures
      */
     static async load(
         gltf,
@@ -20,7 +22,8 @@ class gltfLoader {
         appendix = undefined,
         allowResourceAbsolutePath = true,
         tangentWorkerUrl = undefined,
-        uploadImages = true
+        uploadImages = true,
+        texturesOf = undefined
     ) {
         const buffers = gltfLoader.getBuffers(appendix);
         const additionalFiles = gltfLoader.getAdditionalFiles(appendix);
@@ -58,6 +61,9 @@ class gltfLoader {
 
         await Promise.all([buffersPromise, imagesPromise, tangentsPromise]);
         const result = gltf.initGl(webGlContext);
+        if (texturesOf !== undefined) {
+            shareTextures(gltf, texturesOf);
+        }
         if (gltf.deferImageData && uploadImages) {
             await gltfLoader.uploadDeferredImages(gltf, webGlContext);
         }
@@ -114,7 +120,9 @@ class gltfLoader {
             typeof WebGLTexture !== "undefined" && object instanceof WebGLTexture;
         for (const image of gltf.images ?? []) {
             const content = image.image;
-            if (isGlTexture(content)) {
+            if (image.isShared) {
+                // another glTF still uses it
+            } else if (isGlTexture(content)) {
                 // KTX2 textures, joint and morph target textures live on the GPU only
                 webGlContext.deleteTexture(content);
             } else {
@@ -126,7 +134,7 @@ class gltfLoader {
 
         for (const texture of gltf.textures ?? []) {
             for (const glTexture of [texture.glTexture, texture.glTextureSRGB]) {
-                if (isGlTexture(glTexture)) {
+                if (isGlTexture(glTexture) && !texture.isShared) {
                     webGlContext.deleteTexture(glTexture); // deleting twice is allowed
                 }
             }

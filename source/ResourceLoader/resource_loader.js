@@ -62,13 +62,14 @@ class ResourceLoader {
      * @param {Boolean} allowResourceAbsolutePath whether to allow absolute paths for images/buffers.
      * @param {Object} [options]
      * @param {Boolean} [options.textures] false: only find out which images exist, e.g. to export the geometry
+     * @param {glTF} [options.texturesOf] its textures are used for the same files; unload it last
      * @returns {Promise} a promise that fulfills when the gltf file was loaded
      */
     async loadGltf(
         gltfFile,
         externalFiles,
         allowResourceAbsolutePath = true,
-        { textures = true } = {}
+        { textures = true, texturesOf = undefined } = {}
     ) {
         let isGlb = undefined;
         let buffers = undefined;
@@ -143,7 +144,8 @@ class ResourceLoader {
             buffers,
             allowResourceAbsolutePath,
             `${this.libPath}tangent.worker.js`,
-            textures
+            textures,
+            texturesOf
         );
 
         return gltf;
