@@ -466,7 +466,7 @@ class GlbExporter {
         const material = this.gltf.materials[materialIndex];
         // the renderer's default material (appended at load) stays the importer's default
         const isDefault =
-            materialIndex === this.gltf.materials.length - 1 &&
+            material.gltfObjectIndex === undefined &&
             material.name === "Default Material";
         const index = isDefault ? undefined : this.json.materials.length;
         this.materialMap.set(materialIndex, index);

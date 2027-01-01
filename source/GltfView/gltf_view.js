@@ -15,6 +15,7 @@ import { PainterGlbExporter } from "../Renderer/painter_exporter.js";
 import { triangleList } from "../Renderer/uv_tiles.js";
 import { getMsfsEmissiveMultiplier } from "../gltf/msfs.js";
 import { loadedTriangles, setTriangles } from "../gltf/mesh_editing.js";
+import { addOverlay, removeOverlay } from "../gltf/overlay.js";
 
 /**
  * GltfView represents a view on a gltf, e.g. in a canvas
@@ -241,6 +242,28 @@ class GltfView {
         this.updateDrawables(state);
     }
 
+    /**
+     * Shows a second glTF (from ResourceLoader.loadGltf) below nodes of the shown one. Overlays
+     * can't be picked and aren't exported. See gltf/overlay.js.
+     */
+    addOverlay(state, overlay, parents) {
+        const materialOffset = addOverlay(state.gltf, overlay, parents);
+        this.updateDrawables(state);
+        return materialOffset;
+    }
+
+    removeOverlay(state, overlay) {
+        for (const primitive of overlay.meshes.flatMap((mesh) => mesh.primitives)) {
+            primitive.vertexArrays?.forEach(({ vertexArray }) =>
+                this.context.deleteVertexArray(vertexArray)
+            );
+            primitive.vertexArrays = undefined;
+        }
+        removeOverlay(state.gltf, overlay);
+        gltfLoader.unload(overlay, this.context);
+        this.updateDrawables(state);
+    }
+
     /** Has to be called when nodes got another mesh or none. */
     updateDrawables(state) {
         state.materialsVersion = (state.materialsVersion ?? 0) + 1;
@@ -252,7 +275,9 @@ class GltfView {
         const sceneIndex = state.sceneIndex ?? 0;
         const params = state.renderingParameters;
         const shownNodes = new Set(
-            gltf.scenes[sceneIndex].gatherNodes(gltf, params.enabledExtensions).nodes
+            gltf.scenes[sceneIndex]
+                .gatherNodes(gltf, params.enabledExtensions)
+                .nodes.filter((node) => !node.isOverlay)
         );
         this.textureReader ??= new TextureReader(this.renderer.webGl);
         return {

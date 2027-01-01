@@ -909,6 +909,7 @@ class gltfRenderer {
             const pickingNodes = state.pickingNodeIndices;
             const pickable = (node, primitive) =>
                 visibleNodes.has(node) &&
+                !node.isOverlay &&
                 (pickingNodes === undefined
                     ? !this.isHiddenPrimitive(state, primitive)
                     : pickingNodes.has(node.gltfObjectIndex) &&
