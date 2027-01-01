@@ -1,4 +1,5 @@
-import { vec3 } from "gl-matrix";
+import { mat4 } from "gl-matrix";
+import { ViewBox } from "./view_box.js";
 import { GltfState } from "../GltfState/gltf_state.js";
 import { gltfRenderer } from "../Renderer/renderer.js";
 import { GL } from "../Renderer/webgl.js";
@@ -158,7 +159,7 @@ class GltfView {
                 ? readAccessor(state.gltf, accessors[indices], false)
                 : Uint32Array.from({ length: accessors[POSITION].count }, (_, i) => i);
         return {
-            triangles: Uint32Array.from(triangleList(list, mode)),
+            triangles: new Uint32Array(triangleList(list, mode)),
             uvs:
                 TEXCOORD_0 !== undefined
                     ? readAccessor(state.gltf, accessors[TEXCOORD_0], true)
@@ -173,12 +174,58 @@ class GltfView {
     readWorldPositions(state, node, primitive) {
         const exporter = new PainterGlbExporter(state.gltf, {});
         const { positions, matrix } = exporter.placedPositions(node, primitive);
-        const world = Float32Array.from(positions);
-        for (let i = 0; i < world.length; i += 3) {
-            const position = world.subarray(i, i + 3);
-            vec3.transformMat4(position, position, matrix);
+        const [a, b, c, , d, e, f, , g, h, i, , tx, ty, tz] = matrix;
+        const world = new Float32Array(positions);
+        for (let k = 0; k < world.length; k += 3) {
+            const x = world[k];
+            const y = world[k + 1];
+            const z = world[k + 2];
+            world[k] = a * x + d * y + g * z + tx;
+            world[k + 1] = b * x + e * y + h * z + ty;
+            world[k + 2] = c * x + f * y + i * z + tz;
         }
         return world;
+    }
+
+    /**
+     * The matrices that place a node's vertices: as long as they are the same, so are the
+     * positions of readWorldPositions.
+     * @returns {mat4[]} copies
+     */
+    readPose(state, node) {
+        const { nodes, skins } = state.gltf;
+        const placing =
+            node.skin === undefined ? [] : skins[node.skin].joints.map((joint) => nodes[joint]);
+        return [node, ...placing].map((placing) => mat4.clone(placing.getRenderedWorldTransform()));
+    }
+
+    /**
+     * A box in the last frame, to find what is in it.
+     * @param {GltfState} state
+     * @param {{x: number, y: number, width: number, height: number}} region in pixels of the
+     *   view, from the bottom left
+     * @param {boolean} onlyVisible otherwise hidden faces count as visible
+     * @returns {ViewBox}
+     */
+    readViewBox(state, region, onlyVisible) {
+        const { currentWidth, currentHeight, viewMatrix, projMatrix, viewProjectionMatrix } =
+            this.renderer;
+        const { x, y, width, height } = region;
+        return new ViewBox(state.gltf, {
+            width,
+            height,
+            viewHeight: currentHeight,
+            bounds: [
+                (x / currentWidth) * 2 - 1,
+                (y / currentHeight) * 2 - 1,
+                ((x + width) / currentWidth) * 2 - 1,
+                ((y + height) / currentHeight) * 2 - 1
+            ],
+            view: mat4.clone(viewMatrix),
+            projection: mat4.clone(projMatrix),
+            viewProjection: mat4.clone(viewProjectionMatrix),
+            distances: onlyVisible ? this.renderer.readViewDistances(state, region) : undefined
+        });
     }
 
     /**

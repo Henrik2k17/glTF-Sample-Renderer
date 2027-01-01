@@ -220,7 +220,7 @@ class PainterGlbExporter extends GlbExporter {
     placedPositions(node, primitive) {
         if (node.skin !== undefined) {
             const joints = this.jointMatrices(this.gltf.skins[node.skin]);
-            const positions = this.bakeVertices(node, primitive, joints).POSITION;
+            const positions = this.bakeVertices(node, primitive, joints, ["POSITION"]).POSITION;
             return { positions, matrix: mat4.create() };
         }
         const accessor = this.gltf.accessors[primitive.attributes.POSITION];
@@ -476,8 +476,8 @@ class PainterGlbExporter extends GlbExporter {
         });
     }
 
-    /** World space POSITION, NORMAL and TANGENT of a primitive of a skinned mesh. */
-    bakeVertices(node, primitive, joints) {
+    /** World space attributes of a primitive of a skinned mesh: all three, or some of them. */
+    bakeVertices(node, primitive, joints, names = ["POSITION", "NORMAL", "TANGENT"]) {
         const read = (name, normalized = true) => {
             const accessor = this.gltf.accessors[primitive.attributes[name]];
             return accessor && readAccessor(this.gltf, accessor, normalized);
@@ -486,8 +486,8 @@ class PainterGlbExporter extends GlbExporter {
             .map((set) => [read(`JOINTS_${set}`, false), read(`WEIGHTS_${set}`)])
             .filter(([indices, weights]) => indices !== undefined && weights !== undefined);
         const [position, normal, tangent] = ["POSITION", "NORMAL", "TANGENT"].map((name) => {
-            const data = read(name);
-            return data && Float32Array.from(data); // baked in place
+            const data = names.includes(name) ? read(name) : undefined;
+            return data && new Float32Array(data); // baked in place
         });
 
         const matrix = mat4.clone(node.getRenderedWorldTransform()); // when it has no joints
@@ -515,8 +515,12 @@ class PainterGlbExporter extends GlbExporter {
                     }
                 }
                 // null for a singular matrix (a part scaled to nothing): keep the last one
-                mat3.normalFromMat4(normalMatrix, matrix);
-                mat3.fromMat4(directionMatrix, matrix);
+                if (normal !== undefined) {
+                    mat3.normalFromMat4(normalMatrix, matrix);
+                }
+                if (tangent !== undefined) {
+                    mat3.fromMat4(directionMatrix, matrix);
+                }
             }
             transform(position, i * 3, () => vec3.transformMat4(v, v, matrix));
             if (normal !== undefined) {

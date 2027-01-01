@@ -700,6 +700,65 @@ class gltfRenderer {
         });
     }
 
+    /**
+     * Draws the last frame's pickable primitives again to read how far away the surface in each
+     * pixel of a region is.
+     * @param {GltfState} state
+     * @param {{x: number, y: number, width: number, height: number}} region in pixels of the
+     *   view, from the bottom left
+     * @returns {Float32Array} distances along the view direction, in rows from the bottom;
+     *   Infinity where nothing is
+     */
+    readViewDistances(state, { x, y, width, height }) {
+        const gl = this.webGl.context;
+        const textures = [GL.R32UI, GL.R32UI, GL.DEPTH_COMPONENT24].map((format) => {
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
+            return texture;
+        });
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        const framebuffer = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.DEPTH_ATTACHMENT].forEach((attachment, i) =>
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, attachment, gl.TEXTURE_2D, textures[i], 0)
+        );
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+        gl.viewport(-x, -y, this.currentWidth, this.currentHeight);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        const background = 0xffffffff;
+        gl.clearBufferuiv(gl.COLOR, 0, [0, 0, 0, 0]);
+        gl.clearBufferuiv(gl.COLOR, 1, [background, 0, 0, 0]);
+        gl.clearBufferfv(gl.DEPTH, 0, [1]);
+
+        this.beginPass("region");
+        for (const { primitive, node } of this.selectionDrawables) {
+            this.drawPrimitive(state, { picking: true, cull: true }, primitive, node, this.viewProjectionMatrix);
+        }
+        this.endPass();
+
+        const depths = new Uint32Array(width * height);
+        gl.readBuffer(gl.COLOR_ATTACHMENT1);
+        gl.readPixels(0, 0, width, height, gl.RED_INTEGER, gl.UNSIGNED_INT, depths);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteFramebuffer(framebuffer);
+        textures.forEach((texture) => gl.deleteTexture(texture));
+
+        const projection = this.projMatrix;
+        return Float32Array.from(depths, (depth) => {
+            if (depth === background) {
+                return Infinity;
+            }
+            const z = (depth / 4294967295) * 2 - 1;
+            // perspective: z * distance = projection[14] - projection[10] * distance
+            return projection[11] === 0
+                ? (projection[14] - z) / projection[10]
+                : projection[14] / (z + projection[10]);
+        });
+    }
+
     releaseOverlayLines() {
         this.overlayLineBuffers.forEach((buffer) => this.webGl.context.deleteBuffer(buffer));
         this.overlayLineBuffers.clear();
@@ -2260,7 +2319,7 @@ class gltfRenderer {
             this.webGl.context.frontFace(frontFace);
         }
 
-        const cull = !(material.doubleSided || renderpassConfiguration.picking);
+        const cull = !(material.doubleSided || (renderpassConfiguration.picking && !renderpassConfiguration.cull));
         if (glState.cull !== cull)
         {
             glState.cull = cull;
