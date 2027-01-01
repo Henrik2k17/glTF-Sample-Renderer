@@ -53,6 +53,32 @@ function getPrimitiveBounds(gltf, primitive) {
 }
 
 /**
+ * World-space box around a drawable's transformed local box (Arvo), as centre and half sizes:
+ * the centre transformed, the half sizes summed over the absolute matrix entries. Kept in the
+ * drawable until its node moves.
+ */
+function getWorldBox(drawable, { center, extent }) {
+    const { node } = drawable;
+    const m = node.getRenderedWorldTransform();
+    const known = drawable.worldBox;
+    if (known !== undefined && known.matrix === m && known.version === node.transformVersion) {
+        return known.box;
+    }
+    const [lx, ly, lz] = center;
+    const [ex, ey, ez] = extent;
+    const box = [
+        m[0] * lx + m[4] * ly + m[8] * lz + m[12],
+        m[1] * lx + m[5] * ly + m[9] * lz + m[13],
+        m[2] * lx + m[6] * ly + m[10] * lz + m[14],
+        Math.abs(m[0]) * ex + Math.abs(m[4]) * ey + Math.abs(m[8]) * ez,
+        Math.abs(m[1]) * ex + Math.abs(m[5]) * ey + Math.abs(m[9]) * ez,
+        Math.abs(m[2]) * ex + Math.abs(m[6]) * ey + Math.abs(m[10]) * ez
+    ];
+    drawable.worldBox = { matrix: m, version: node.transformVersion, box };
+    return box;
+}
+
+/**
  * Whether a drawable may be visible. Skinned, morphed and GPU-instanced primitives move
  * outside their accessor bounds, so they always count as visible.
  */
@@ -65,17 +91,13 @@ function isDrawableInFrustum(gltf, drawable, planes) {
     if (bounds === null) {
         return true;
     }
-    // World-space box around the transformed local box (Arvo): centre transformed, half sizes
-    // summed over the absolute matrix entries.
-    const m = node.getRenderedWorldTransform();
-    const [lx, ly, lz] = bounds.center;
-    const [ex, ey, ez] = bounds.extent;
-    const cx = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
-    const cy = m[1] * lx + m[5] * ly + m[9] * lz + m[13];
-    const cz = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
-    const wx = Math.abs(m[0]) * ex + Math.abs(m[4]) * ey + Math.abs(m[8]) * ez;
-    const wy = Math.abs(m[1]) * ex + Math.abs(m[5]) * ey + Math.abs(m[9]) * ez;
-    const wz = Math.abs(m[2]) * ex + Math.abs(m[6]) * ey + Math.abs(m[10]) * ez;
+    const box = getWorldBox(drawable, bounds);
+    const cx = box[0];
+    const cy = box[1];
+    const cz = box[2];
+    const wx = box[3];
+    const wy = box[4];
+    const wz = box[5];
     for (let o = 0; o < 24; o += 4) {
         const a = planes[o];
         const b = planes[o + 1];

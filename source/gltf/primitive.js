@@ -58,6 +58,9 @@ class gltfPrimitive extends GltfObject {
         // Compare against a stored value to detect whether a redraw is needed.
         this.lastSortViewMatrix = undefined;
 
+        // Where its vertices and indices are in shared buffers (see Renderer/shared_geometry.js)
+        this.sharedRange = undefined;
+
         // The primitive centroid is used for depth sorting.
         this.centroid = undefined;
     }

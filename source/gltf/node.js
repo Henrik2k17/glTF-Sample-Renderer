@@ -41,6 +41,9 @@ class gltfNode extends GltfObject {
         // These are set if this or any parent transform changed
         this.dirtyTransform = true;
         this.dirtyScale = true;
+
+        // Increased when worldTransform changes; 0: it was never calculated
+        this.transformVersion = 0;
     }
 
     // eslint-disable-next-line no-unused-vars
@@ -179,12 +182,8 @@ class gltfNode extends GltfObject {
     }
 
     isLocalTransformDirty() {
-        for (const prop of ["rotation", "scale", "translation"]) {
-            if (this.animatedPropertyObjects[prop].dirty) {
-                return true;
-            }
-        }
-        return false;
+        const { rotation, scale, translation } = this.animatedPropertyObjects;
+        return rotation.dirty || scale.dirty || translation.dirty;
     }
 
     clearTransformDirty() {

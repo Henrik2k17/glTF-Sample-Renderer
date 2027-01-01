@@ -7,6 +7,12 @@ import { AnimatableProperty } from "./animatable_property.js";
 import { JsonPointer } from "json-ptr";
 import { translateMsfsAnimationJson } from "./msfs.js";
 
+const TransformPaths = new Set([
+    InterpolationPath.TRANSLATION,
+    InterpolationPath.ROTATION,
+    InterpolationPath.SCALE
+]);
+
 class gltfAnimation extends GltfObject {
     static animatedProperties = [];
     constructor() {
@@ -29,6 +35,7 @@ class gltfAnimation extends GltfObject {
         this.maxTime = NaN;
         this.minTime = NaN;
         this.disjointAnimations = [];
+        this.restedAt = undefined; // AnimatableProperty.changeCount when it was last deactivated
 
         this.errors = [];
     }
@@ -102,6 +109,10 @@ class gltfAnimation extends GltfObject {
         if (this.channels === undefined) {
             return;
         }
+        // Aircraft have over a thousand animations, most of them deactivated all the time
+        if (totalTime === undefined && this.restedAt === AnimatableProperty.changeCount) {
+            return;
+        }
 
         this.computeMinMaxTime(gltf);
 
@@ -156,6 +167,18 @@ class gltfAnimation extends GltfObject {
             const sampler = this.samplers[channel.sampler];
             const interpolator = this.interpolators[i];
 
+            const node = gltf.nodes[channel.target.node];
+            if (node !== undefined && TransformPaths.has(channel.target.path)) {
+                this.advanceTransform(
+                    gltf,
+                    i,
+                    node.animatedPropertyObjects[channel.target.path],
+                    elapsedTime,
+                    reverse
+                );
+                continue;
+            }
+
             let property = null;
             switch (channel.target.path) {
                 case InterpolationPath.TRANSLATION:
@@ -181,7 +204,8 @@ class gltfAnimation extends GltfObject {
 
             // Search for the animated property
             if (property != null) {
-                let jsonPointer = JsonPointer.create(property);
+                let jsonPointer = (interpolator.pointers[property] ??=
+                    JsonPointer.create(property));
                 let parentObject = jsonPointer.parent(gltf);
                 if (parentObject === undefined) {
                     if (!this.errors.includes(property)) {
@@ -267,6 +291,10 @@ class gltfAnimation extends GltfObject {
             }
         }
 
+        if (totalTime === undefined) {
+            this.restedAt = AnimatableProperty.changeCount;
+        }
+
         // Handle end/stop of animation in interactivity
         if (stopAnimation) {
             this.createdTimestamp = undefined;
@@ -279,6 +307,38 @@ class gltfAnimation extends GltfObject {
             this.endCallback?.();
             this.reset();
         }
+    }
+
+    /** The part of advance for a channel with the translation, rotation or scale of a node. */
+    advanceTransform(gltf, index, animatedProperty, time, reverse) {
+        const interpolator = this.interpolators[index];
+        const last = interpolator.lastTransform;
+        if (
+            time !== undefined &&
+            last.time === time &&
+            last.property === animatedProperty &&
+            last.value === animatedProperty.animatedValue
+        ) {
+            return; // e.g. a lever that is held in its position
+        }
+        const channel = this.channels[index];
+        const value = interpolator.interpolate(
+            gltf,
+            channel,
+            this.samplers[channel.sampler],
+            time,
+            animatedProperty.restValue.length,
+            this.maxTime,
+            reverse
+        );
+        if (value === undefined) {
+            animatedProperty.rest();
+            return;
+        }
+        animatedProperty.animate(value);
+        last.time = time;
+        last.property = animatedProperty;
+        last.value = value;
     }
 }
 

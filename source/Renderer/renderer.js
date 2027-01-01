@@ -38,7 +38,9 @@ import { jsToGl, stringHash } from "../gltf/utils.js";
 import { getMsfsClampedTextures, updateMsfsMaterialUniforms } from "../gltf/msfs_material.js";
 import { buildMsfsHelperLines } from "../gltf/msfs_helpers.js";
 import { getFrustumPlanes, isDrawableInFrustum } from "./frustum_culling.js";
+import { SharedGeometry } from "./shared_geometry.js";
 import { gltfMaterial } from "../gltf/material.js";
+import { AnimatableProperty } from "../gltf/animatable_property.js";
 
 const NoHighlightColor = vec4.fromValues(0, 0, 0, 0);
 // Picking ids hold the node's picking color in the low 24 bits (see drawPrimitive).
@@ -68,6 +70,8 @@ function defineList(defines) {
 }
 const InstancingDefines = defineList(["USE_INSTANCING 1"]);
 
+const EnvironmentTextureCount = 6; // applyEnvironmentMap and u_SheenELUT
+
 class gltfRenderer {
     constructor(context) {
         this.shader = undefined; // current shader
@@ -85,6 +89,8 @@ class gltfRenderer {
         this.opaqueDepthTexture = 0;
         this.pickingIDTexture = 0;
         this.msfsSamplers = new Map(); // ASOBO_material_UV_options clamp samplers by parameters
+        this.boundVertexArray = null;
+        this.boundTextures = { shader: undefined, material: undefined, units: 0 }; // of the last draw
         this.msfsSamplerUnits = []; // texture units with such a sampler bound for the current draw
         this.pickingPositionTexture = 0;
         this.pickingDepthTexture = 0;
@@ -693,11 +699,26 @@ class gltfRenderer {
         }
         const extents = state.userCamera.sceneExtents;
         const sceneSize = vec3.distance(extents.min, extents.max);
-        return buildMsfsHelperLines(state.gltf, state.sceneIndex, {
-            colliders: params.showMsfsColliders,
-            lights: params.showMsfsLights,
-            size: Number.isFinite(sceneSize) && sceneSize > 0 ? Math.min(Math.max(sceneSize * 0.05, 0.25), 2) : 0.5
-        });
+        const size = Number.isFinite(sceneSize) && sceneSize > 0 ? Math.min(Math.max(sceneSize * 0.05, 0.25), 2) : 0.5;
+        const sources = [
+            state.gltf,
+            state.sceneIndex,
+            state.materialsVersion,
+            params.showMsfsColliders,
+            params.showMsfsLights,
+            size,
+            AnimatableProperty.changeCount
+        ];
+        // The physics engine moves nodes without changing their properties
+        if (state.physicsController.enabled || !sources.every((source, i) => source === this.helperLines?.sources[i])) {
+            const lines = buildMsfsHelperLines(state.gltf, state.sceneIndex, {
+                colliders: params.showMsfsColliders,
+                lights: params.showMsfsLights,
+                size
+            });
+            this.helperLines = { sources, lines };
+        }
+        return this.helperLines.lines;
     }
 
     /**
@@ -934,6 +955,14 @@ class gltfRenderer {
         this.materialsVersion = state.materialsVersion;
         this.drawablesGltf = state.gltf;
 
+        state.gltf.sharedGeometry ??= new SharedGeometry(
+            this.webGl.context,
+            state.gltf,
+            state.gltf.meshes
+                .flatMap((mesh) => mesh.primitives)
+                .filter((primitive) => primitive.material !== undefined && !isMsfsHiddenPrimitive(state.gltf, primitive, params))
+        );
+
         // collect drawables by essentially zipping primitives (for geometry and material)
         // and nodes for the transform
         const drawables = this.collectDrawables(
@@ -946,7 +975,7 @@ class gltfRenderer {
         this.programsStartedFor = undefined;
 
         // opaque drawables don't need sorting
-        this.opaqueDrawables = drawables.filter(
+        const opaqueDrawables = drawables.filter(
             ({ primitive }) =>
                 state.gltf.materials[primitive.material].alphaMode !== "BLEND" &&
                 (state.gltf.materials[primitive.material].extensions === undefined ||
@@ -956,7 +985,7 @@ class gltfRenderer {
         );
 
         let counter = 0;
-        this.opaqueDrawables = Object.groupBy(this.opaqueDrawables, (a) => {
+        const instances = Object.groupBy(opaqueDrawables, (a) => {
             const winding = Math.sign(mat4.determinant(a.node.getRenderedWorldTransform()));
             const id = `${a.node.mesh}_${winding}_${a.primitiveIndex}`;
             // Disable instancing for skins, morph targets and if the GPU attributes limit is reached.
@@ -980,6 +1009,7 @@ class gltfRenderer {
             }
             return id;
         });
+        this.opaqueInstances = Object.values(instances); // drawables of the same mesh
 
         // transparent drawables need sorting before they can be drawn
         this.transparentDrawables = drawables.filter(
@@ -1107,7 +1137,7 @@ class gltfRenderer {
         const drawStart = profiler?.now();
 
         const instanceWorldTransforms = [];
-        for (const instance of Object.values(this.opaqueDrawables)) {
+        for (const instance of this.opaqueInstances) {
             let instanceOffset = undefined;
             if (instance.length > 1) {
                 instanceOffset = [];
@@ -1275,7 +1305,7 @@ class gltfRenderer {
 
             this.beginPass("transmission");
             let drawableCounter = 0;
-            for (const instance of Object.values(this.opaqueDrawables)) {
+            for (const instance of this.opaqueInstances) {
                 const drawable = instance[0];
                 let renderpassConfiguration = {};
                 renderpassConfiguration.linearOutput = true;
@@ -1448,7 +1478,7 @@ class gltfRenderer {
 
         let drawableCounter = 0;
         this.beginPass("main");
-        for (const instance of Object.values(this.opaqueDrawables)) {
+        for (const instance of this.opaqueInstances) {
             const drawable = instance[0];
             let renderpassConfiguration = {};
             renderpassConfiguration.linearOutput = true;
@@ -1529,6 +1559,7 @@ class gltfRenderer {
                     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
                     gl.viewport(aspectOffsetX, aspectOffsetY, aspectWidth, aspectHeight);
 
+                    this.resetDrawState();
                     this.drawSplat(
                         state,
                         drawable.primitive,
@@ -1977,9 +2008,10 @@ class gltfRenderer {
         this.profiler?.setPass(name);
     }
 
-    /** Forgets the bound program, textures and fixed function state, e.g. after other drawing. */
+    /** Forgets the bound program, textures and fixed function state: before and after other drawing. */
     resetDrawState()
     {
+        this.releaseDrawState();
         this.currentProgram = undefined;
         this.drawState = {};
         this.webGl.trackBindings(true);
@@ -1988,16 +2020,51 @@ class gltfRenderer {
     /** Ends a draw pass: code after it may bind textures directly. */
     endPass()
     {
+        this.releaseDrawState();
         this.webGl.trackBindings(false);
     }
 
-    /** Define lists shared by all draws of a frame; materials' lists are added when first drawn. */
+    /** Undoes what drawPrimitive leaves for the next draw and other drawing doesn't expect. */
+    releaseDrawState()
+    {
+        const gl = this.webGl.context;
+        gl.bindVertexArray(null);
+        this.boundVertexArray = null;
+        gl.disable(GL.POLYGON_OFFSET_FILL);
+        this.drawState.depthBias = 0;
+        this.releaseSamplers();
+        this.boundTextures.shader = undefined;
+    }
+
+    /** Sampler objects stay bound to their texture unit until they are released. */
+    releaseSamplers()
+    {
+        for (const unit of this.msfsSamplerUnits)
+        {
+            this.webGl.context.bindSampler(unit, null);
+        }
+        this.msfsSamplerUnits.length = 0;
+    }
+
+    /**
+     * Define lists shared by all draws, kept as long as the parameters they depend on stay the
+     * same; materials' lists are added when first drawn.
+     */
     prepareFrameDefines(state)
     {
         const fragDefines = [];
         this.pushFragParameterDefines(fragDefines, state);
+        const frag = defineList(fragDefines);
+        const { skinning, morphing, enabledExtensions } = state.renderingParameters;
+        const key = JSON.stringify([frag.hash, skinning, morphing, enabledExtensions]);
+        if (this.frameDefines?.key === key && this.frameDefines.gltf === state.gltf)
+        {
+            return;
+        }
         this.frameDefines = {
-            frag: defineList(fragDefines),
+            key,
+            gltf: state.gltf,
+            frag,
             vertParameters: new Map(), // skinning and morph target count -> list
             materials: new Map() // material -> { vert, frag }
         };
@@ -2027,7 +2094,7 @@ class gltfRenderer {
         const splats = state.renderingParameters.enabledExtensions.KHR_gaussian_splatting;
         for (const pass of passes)
         {
-            Object.values(this.opaqueDrawables).forEach((instance, index) =>
+            this.opaqueInstances.forEach((instance, index) =>
                 start(pass, instance[0], instanceWorldTransforms[index] !== undefined)
             );
             for (const drawable of this.transparentDrawables)
@@ -2201,36 +2268,67 @@ class gltfRenderer {
         return program;
     }
 
+    /** Where the primitive is in shared buffers; undefined: it has its own ones. */
+    getSharedRange({ sharedRange, indices })
+    {
+        return sharedRange?.indices === indices ? sharedRange : undefined;
+    }
+
     /**
      * Binds the primitive's vertex array for the current program (attribute locations differ
-     * between programs), creating it on first use. Returns { vertexArray, vertexCount }, or
-     * undefined if the primitive can't be drawn.
+     * between programs), creating it on first use. It holds the attribute setup (instance
+     * attributes included) and stays bound until the next draw or releaseDrawState. Returns
+     * { vertexArray, vertexCount }, or undefined if the primitive can't be drawn.
      */
     bindVertexArray(state, renderpassConfiguration, primitive)
     {
         const gl = this.webGl.context;
-        primitive.vertexArrays ??= new Map();
-        let entry = primitive.vertexArrays.get(this.shader);
+        const range = this.getSharedRange(primitive);
+        const vertexArrays = range !== undefined ? range.page.vertexArrays : (primitive.vertexArrays ??= new Map());
+        let entry = vertexArrays.get(this.shader);
         if (entry !== undefined)
         {
-            gl.bindVertexArray(entry.vertexArray);
+            if (this.boundVertexArray !== entry.vertexArray)
+            {
+                gl.bindVertexArray(entry.vertexArray);
+                this.boundVertexArray = entry.vertexArray;
+            }
             return entry;
         }
 
         entry = { vertexArray: gl.createVertexArray(), vertexCount: 0 };
         gl.bindVertexArray(entry.vertexArray);
+        this.boundVertexArray = entry.vertexArray;
         const fail = () => {
             gl.bindVertexArray(null);
+            this.boundVertexArray = null;
             gl.deleteVertexArray(entry.vertexArray);
             return undefined;
         };
+        // for picking the vertex shader only has the position
+        const isUsed = (attribute) => !renderpassConfiguration.picking || attribute === "POSITION";
+        if (range !== undefined)
+        {
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, range.page.indexBuffer);
+            gl.bindBuffer(gl.ARRAY_BUFFER, range.page.buffer);
+            for (const { attribute, name, accessor, size, offset } of range.page.attributes)
+            {
+                const location = isUsed(attribute) ? this.shader.getAttributeLocation(name) : -1;
+                if (location >= 0)
+                {
+                    this.webGl.pointAttribute(location, accessor, size, offset, attribute.startsWith("JOINTS"));
+                }
+            }
+            vertexArrays.set(this.shader, entry);
+            return entry;
+        }
         if (primitive.indices !== undefined && !this.webGl.setIndices(state.gltf, primitive.indices))
         {
             return fail();
         }
         for (const attribute of primitive.glAttributes)
         {
-            if (renderpassConfiguration.picking && (attribute.attribute !== "POSITION" || attribute.attribute.startsWith("JOINTS") || attribute.attribute.startsWith("WEIGHTS"))) {
+            if (!isUsed(attribute.attribute)) {
                 continue;
             }
             const gltfAccessor = state.gltf.accessors[attribute.accessor];
@@ -2246,7 +2344,7 @@ class gltfRenderer {
                 return fail(); // skip this primitive
             }
         }
-        primitive.vertexArrays.set(this.shader, entry);
+        vertexArrays.set(this.shader, entry);
         this.vertexArrayOwners.push(primitive);
         return entry;
     }
@@ -2263,6 +2361,46 @@ class gltfRenderer {
             primitive.vertexArrays = undefined;
         }
         this.vertexArrayOwners = [];
+    }
+
+    /** selectProgram, whose result is kept in the primitive as long as the parameters stay the same. */
+    getProgram(state, renderpassConfiguration, primitive, material, node, instanced)
+    {
+        if (primitive.targets.length > 0)
+        {
+            return this.selectProgram(state, renderpassConfiguration, primitive, material, node, instanced);
+        }
+        let known = primitive.programs;
+        if (known === undefined || known.frameDefines !== this.frameDefines || known.material !== material)
+        {
+            known = { frameDefines: this.frameDefines, material, byPass: [] };
+            primitive.programs = known;
+        }
+        const { linearOutput, transmission, scatter, picking } = renderpassConfiguration;
+        const key =
+            (linearOutput ? 1 : 0) +
+            (transmission ? 2 : 0) +
+            (scatter ? 4 : 0) +
+            (picking ? 8 : 0) +
+            (instanced ? 16 : 0) +
+            (node.skin !== undefined ? 32 : 0);
+        return (known.byPass[key] ??= this.selectProgram(state, renderpassConfiguration, primitive, material, node, instanced));
+    }
+
+    /** What drawing needs of a node's world transform, kept in the node until it moves. */
+    getNodeMatrices(node, worldTransform)
+    {
+        const known = node.drawMatrices;
+        if (known !== undefined && known.worldTransform === worldTransform && known.version === node.transformVersion)
+        {
+            return known;
+        }
+        const normalMatrix = mat4.create();
+        mat4.invert(normalMatrix, worldTransform);
+        mat4.transpose(normalMatrix, normalMatrix);
+        const mirrored = mat4.determinant(worldTransform) < 0.0;
+        node.drawMatrices = { worldTransform, version: node.transformVersion, normalMatrix, mirrored };
+        return node.drawMatrices;
     }
 
     /** The material of the primitive, or the one of the chosen KHR_materials_variants variant. */
@@ -2291,7 +2429,7 @@ class gltfRenderer {
         const material = this.getDrawnMaterial(state, primitive);
 
         //select shader permutation, compile and link program.
-        const shader = this.selectProgram(state, renderpassConfiguration, primitive, material, node, instanceOffset !== undefined);
+        const shader = this.getProgram(state, renderpassConfiguration, primitive, material, node, instanceOffset !== undefined);
         if (shader === undefined)
         {
             return;
@@ -2311,6 +2449,8 @@ class gltfRenderer {
             shader.passId = this.passId;
             shader.lastMaterial = undefined;
             shader.lastNode = undefined;
+            shader.lastHighlight = undefined;
+            shader.lastEmissiveMultiplier = undefined;
             this.shader.updateUniform("u_ViewProjectionMatrix", viewProjectionMatrix);
             this.shader.updateUniform("u_Exposure", state.renderingParameters.exposure, false);
             this.shader.updateUniform("u_Camera", this.currentCameraPosition, false);
@@ -2329,14 +2469,12 @@ class gltfRenderer {
         }
 
         const worldTransform = node.getRenderedWorldTransform();
+        const { normalMatrix, mirrored } = this.getNodeMatrices(node, worldTransform);
 
         // update model dependant matrices once per node (primitives of a mesh follow each other)
         if (shader.lastNode !== node)
         {
             shader.lastNode = node;
-            const normalMatrix = mat4.create();
-            mat4.invert(normalMatrix, worldTransform);
-            mat4.transpose(normalMatrix, normalMatrix);
             this.shader.updateUniform("u_ModelMatrix", worldTransform);
             this.shader.updateUniform("u_NormalMatrix", normalMatrix, false);
         }
@@ -2357,26 +2495,32 @@ class gltfRenderer {
                 state.highlightedNodeIndices.has(node.gltfObjectIndex) ||
                 state.highlightedMaterialIndices.has(primitive.material);
             const params = state.renderingParameters;
-            this.shader.updateUniform(
-                "u_HighlightColor",
-                highlighted
-                    ? vec4.fromValues(...params.highlightColor, params.highlightStrength)
-                    : NoHighlightColor,
-                false
-            );
+            if (shader.lastHighlight !== highlighted)
+            {
+                shader.lastHighlight = highlighted;
+                this.shader.updateUniform(
+                    "u_HighlightColor",
+                    highlighted
+                        ? vec4.fromValues(...params.highlightColor, params.highlightStrength)
+                        : NoHighlightColor,
+                    false
+                );
+            }
             // global emissive multiplier times the node's own scale (e.g. MSFS behavior emissive codes)
-            this.shader.updateUniform(
-                "u_EmissiveMultiplier",
-                (params.emissiveMultiplier ?? 1) * (state.nodeEmissiveScales.get(node.gltfObjectIndex) ?? 1),
-                false
-            );
+            const emissiveMultiplier =
+                (params.emissiveMultiplier ?? 1) * (state.nodeEmissiveScales.get(node.gltfObjectIndex) ?? 1);
+            if (shader.lastEmissiveMultiplier !== emissiveMultiplier)
+            {
+                shader.lastEmissiveMultiplier = emissiveMultiplier;
+                this.shader.updateUniform("u_EmissiveMultiplier", emissiveMultiplier, false);
+            }
         }
 
         this.updateAnimationUniforms(state, node, primitive);
 
         // Fixed function state, set when it differs from the previous draw of the pass.
         const glState = this.drawState;
-        const frontFace = mat4.determinant(worldTransform) < 0.0 ? GL.CW : GL.CCW;
+        const frontFace = mirrored ? GL.CW : GL.CCW;
         if (glState.frontFace !== frontFace)
         {
             glState.frontFace = frontFace;
@@ -2474,8 +2618,25 @@ class gltfRenderer {
             this.updateMaterialUniforms(state, material);
         }
 
-        const msfsClamp = renderpassConfiguration.picking ? undefined : getMsfsClampedTextures(material);
-        let textureIndex = 0;
+        // The textures of the draw before are still bound if it had the same program, material
+        // and number of textures; only those of the mesh itself can differ then.
+        const hasMorphTexture = primitive.morphTargetTextureInfo !== undefined;
+        const hasJointTexture = state.renderingParameters.skinning && node.skin !== undefined && primitive.hasWeights && primitive.hasJoints;
+        const boundTextures = this.boundTextures;
+        const units = material.textures.length + (hasMorphTexture ? 1 : 0) + (hasJointTexture ? 1 : 0);
+        const sameTextures =
+            boundTextures.shader === shader &&
+            boundTextures.material === material &&
+            boundTextures.units === units;
+        boundTextures.shader = shader;
+        boundTextures.material = material;
+        boundTextures.units = units;
+        if (!sameTextures)
+        {
+            this.releaseSamplers();
+        }
+        const msfsClamp = sameTextures || renderpassConfiguration.picking ? undefined : getMsfsClampedTextures(material);
+        let textureIndex = sameTextures ? material.textures.length : 0;
         for (; textureIndex < material.textures.length; ++textureIndex)
         {
             let info = material.textures[textureIndex];
@@ -2503,7 +2664,7 @@ class gltfRenderer {
 
 
         // set the morph target texture
-        if (primitive.morphTargetTextureInfo !== undefined)
+        if (hasMorphTexture)
         {
             const location = this.shader.getUniformLocation(primitive.morphTargetTextureInfo.samplerName);
             this.webGl.setTexture(location, state.gltf, primitive.morphTargetTextureInfo, textureIndex); // binds texture and sampler
@@ -2511,7 +2672,7 @@ class gltfRenderer {
         }
 
         // set the joints texture
-        if (state.renderingParameters.skinning && node.skin !== undefined && primitive.hasWeights && primitive.hasJoints)
+        if (hasJointTexture)
         {
             const skin = state.gltf.skins[node.skin];
             const location = this.shader.getUniformLocation(skin.jointTextureInfo.samplerName);
@@ -2522,10 +2683,16 @@ class gltfRenderer {
         if (!renderpassConfiguration.picking) {
             let textureCount = textureIndex;
 
-            textureCount = this.applyEnvironmentMap(state, textureCount);
+            if (sameTextures)
+            {
+                textureCount += state.environment !== undefined ? EnvironmentTextureCount : 0;
+            }
+            else
+            {
+                textureCount = this.applyEnvironmentMap(state, textureCount);
+            }
 
-
-            if (state.environment !== undefined)
+            if (state.environment !== undefined && !sameTextures)
             {
                 this.webGl.setTexture(this.shader.getUniformLocation("u_SheenELUT"), state.environment, state.environment.sheenELUT, textureCount++);
             }
@@ -2565,10 +2732,18 @@ class gltfRenderer {
 
         // MSFS geometry decals need a depth bias to win against the surface they lie on.
         const depthBias = getMsfsDepthBias(material);
-        if (depthBias !== 0)
+        if (glState.depthBias !== depthBias)
         {
-            this.webGl.context.enable(GL.POLYGON_OFFSET_FILL);
-            this.webGl.context.polygonOffset(depthBias, depthBias);
+            glState.depthBias = depthBias;
+            if (depthBias !== 0)
+            {
+                this.webGl.context.enable(GL.POLYGON_OFFSET_FILL);
+                this.webGl.context.polygonOffset(depthBias, depthBias);
+            }
+            else
+            {
+                this.webGl.context.disable(GL.POLYGON_OFFSET_FILL);
+            }
         }
 
         if (this.profiler?.frame !== undefined) {
@@ -2579,10 +2754,13 @@ class gltfRenderer {
         if (drawIndexed)
         {
             const indexAccessor = state.gltf.accessors[primitive.indices];
+            const range = this.getSharedRange(primitive);
+            const indexType = range !== undefined ? GL.UNSIGNED_INT : indexAccessor.componentType;
+            const indexOffset = range?.offset ?? 0;
             if (instanceOffset !== undefined) {
-                this.webGl.context.drawElementsInstanced(primitive.mode, indexAccessor.count, indexAccessor.componentType, 0, instanceOffset.length);
+                this.webGl.context.drawElementsInstanced(primitive.mode, indexAccessor.count, indexType, indexOffset, instanceOffset.length);
             } else {
-                this.webGl.context.drawElements(primitive.mode, indexAccessor.count, indexAccessor.componentType, 0);
+                this.webGl.context.drawElements(primitive.mode, indexAccessor.count, indexType, indexOffset);
             }
         }
         else
@@ -2593,22 +2771,6 @@ class gltfRenderer {
                 this.webGl.context.drawArrays(primitive.mode, 0, vertexCount);
             }
         }
-
-        if (depthBias !== 0)
-        {
-            this.webGl.context.disable(GL.POLYGON_OFFSET_FILL);
-        }
-
-        // Sampler objects stay bound to their unit; release them for later draws.
-        for (const unit of this.msfsSamplerUnits)
-        {
-            this.webGl.context.bindSampler(unit, null);
-        }
-        this.msfsSamplerUnits.length = 0;
-
-        // The vertex array holds the attribute setup (instance attributes included); unbind
-        // it so that code drawing without one doesn't change it.
-        this.webGl.context.bindVertexArray(null);
     }
 
     /** Material uniforms; uploaded when a program draws a different material than before. */
@@ -2721,7 +2883,12 @@ class gltfRenderer {
     updateSkin(state, node) {
         if (state.renderingParameters.skinning && state.gltf.skins !== undefined) {
             const skin = state.gltf.skins[node.skin];
-            skin.computeJoints(state.gltf, this.webGl.context);
+            // The physics engine moves nodes without changing their properties
+            const version = state.physicsController.enabled ? undefined : AnimatableProperty.changeCount;
+            if (version === undefined || skin.jointsVersion !== version) {
+                skin.computeJoints(state.gltf, this.webGl.context);
+                skin.jointsVersion = version;
+            }
         }
     }
 

@@ -418,15 +418,21 @@ class gltfWebGl {
             this.context.bindBuffer(GL.ARRAY_BUFFER, gltfAccessor.glBuffer);
         }
 
+        this.pointAttribute(attributeLocation, gltfAccessor, gltfAccessor.byteStride(gltf), 0, isInteger);
+
+        return true;
+    }
+
+    /** Takes an attribute from the bound buffer, in the format of the accessor. */
+    pointAttribute(attributeLocation, gltfAccessor, stride, offset, isInteger) {
         const components = gltfAccessor.getComponentCount(gltfAccessor.type);
-        const stride = gltfAccessor.byteStride(gltf);
         if (isInteger) {
             this.context.vertexAttribIPointer(
                 attributeLocation,
                 components,
                 gltfAccessor.componentType,
                 stride,
-                0
+                offset
             );
         } else {
             this.context.vertexAttribPointer(
@@ -435,12 +441,10 @@ class gltfWebGl {
                 gltfAccessor.componentType,
                 gltfAccessor.normalized,
                 stride,
-                0
+                offset
             );
         }
         this.context.enableVertexAttribArray(attributeLocation);
-
-        return true;
     }
 
     /**

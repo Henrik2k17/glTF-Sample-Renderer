@@ -23,10 +23,12 @@ class gltfScene extends GltfObject {
             parentDirty,
             parentScaleDirty
         ) {
-            const nodeDirty = parentDirty || node.isLocalTransformDirty();
+            const nodeDirty =
+                parentDirty || node.transformVersion === 0 || node.isLocalTransformDirty();
             node.dirtyTransform = nodeDirty;
             node.dirtyScale = false;
             if (nodeDirty) {
+                node.transformVersion++;
                 mat4.multiply(node.worldTransform, parentTransform, node.getLocalTransform());
                 mat4.invert(node.inverseWorldTransform, node.worldTransform);
                 quat.multiply(node.worldQuaternion, parentRotation, node.rotation);

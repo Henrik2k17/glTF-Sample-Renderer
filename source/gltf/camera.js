@@ -30,21 +30,15 @@ class gltfCamera extends GltfObject {
     }
 
     sortPrimitivesByDepth(gltf, drawables) {
+        const viewMatrix = this.getViewMatrix(gltf);
+        const modelView = mat4.create();
+        const pos = vec3.create();
         // Precompute the distances to avoid their computation during sorting.
         for (const drawable of drawables) {
-            const modelView = mat4.create();
-            mat4.multiply(
-                modelView,
-                this.getViewMatrix(gltf),
-                drawable.node.getRenderedWorldTransform()
-            );
+            mat4.multiply(modelView, viewMatrix, drawable.node.getRenderedWorldTransform());
 
             // Transform primitive centroid to find the primitive's depth.
-            const pos = vec3.transformMat4(
-                vec3.create(),
-                vec3.clone(drawable.primitive.centroid),
-                modelView
-            );
+            vec3.transformMat4(pos, drawable.primitive.centroid, modelView);
 
             drawable.depth = pos[2];
         }

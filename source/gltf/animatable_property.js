@@ -1,5 +1,6 @@
 class AnimatableProperty {
     static dirtyFlagList = []; // Collect all animatable properties with dirty flags set to true
+    static changeCount = 0; // Increased with every change of any property, to keep what depends on them
     static resetAllDirtyFlags() {
         for (const prop of this.dirtyFlagList) {
             prop.dirty = false;
@@ -10,32 +11,34 @@ class AnimatableProperty {
     constructor(value) {
         this.restValue = value;
         this.animatedValue = null;
-        this.dirty = true;
-        AnimatableProperty.dirtyFlagList.push(this);
+        this.dirty = false;
+        this.markChanged();
     }
 
-    restAt(value) {
+    markChanged() {
+        AnimatableProperty.changeCount++;
         if (!this.dirty) {
             this.dirty = true;
             AnimatableProperty.dirtyFlagList.push(this);
         }
+    }
+
+    restAt(value) {
+        if (value === this.restValue && typeof value !== "object") {
+            return; // e.g. the camera's aspect ratio, set in every frame
+        }
+        this.markChanged();
         this.restValue = value;
     }
 
     animate(value) {
-        if (!this.dirty) {
-            this.dirty = true;
-            AnimatableProperty.dirtyFlagList.push(this);
-        }
+        this.markChanged();
         this.animatedValue = value;
     }
 
     rest() {
-        if (!this.dirty) {
-            this.dirty = true;
-            AnimatableProperty.dirtyFlagList.push(this);
-        }
         if (this.animatedValue !== null) {
+            this.markChanged();
             this.animatedValue = null;
         }
     }

@@ -8,6 +8,9 @@ class gltfInterpolator {
         this.prevKey = 0;
         this.prevT = 0.0;
         this.prevRequestedT = 0.0;
+        // Kept by gltfAnimation
+        this.pointers = {}; // JSON pointer -> parsed
+        this.lastTransform = { time: undefined, property: undefined, value: undefined };
     }
 
     slerpQuat(q1, q2, t) {

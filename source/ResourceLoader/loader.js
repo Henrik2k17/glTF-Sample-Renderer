@@ -143,6 +143,8 @@ class gltfLoader {
         }
         gltf.textures = [];
 
+        gltf.sharedGeometry?.destroy();
+        gltf.sharedGeometry = undefined;
         for (const accessor of gltf.accessors ?? []) {
             if (accessor.glBuffer !== undefined) {
                 webGlContext.deleteBuffer(accessor.glBuffer);
