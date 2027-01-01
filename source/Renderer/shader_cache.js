@@ -7,6 +7,7 @@ class ShaderCache {
         this.sources = sources; // shader name -> source code
         this.shaders = new Map(); // name & permutations hashed -> compiled shader
         this.programs = new Map(); // (vertex shader, fragment shader) -> program
+        this.startedPrograms = new Map(); // the same -> WebGLProgram, see startProgram
         this.gl = gl;
 
         // resovle / expande sources (TODO: break include cycles)
@@ -48,6 +49,12 @@ class ShaderCache {
         }
 
         this.programs.clear();
+
+        for (const program of this.startedPrograms.values()) {
+            this.gl.context.deleteProgram(program);
+        }
+
+        this.startedPrograms.clear();
     }
 
     // example args: "pbr.vert", ["NORMALS", "TANGENTS"]
@@ -86,6 +93,23 @@ class ShaderCache {
         return hash;
     }
 
+    /**
+     * Starts to link a program that getShaderProgram is called for later. Start all programs
+     * before getting the first one: the browser then builds them in parallel.
+     */
+    startProgram(vertexShaderHash, fragmentShaderHash) {
+        const hash = String(vertexShaderHash) + "," + String(fragmentShaderHash);
+        if (!this.programs.has(hash) && !this.startedPrograms.has(hash)) {
+            this.startedPrograms.set(
+                hash,
+                this.gl.linkProgram(
+                    this.shaders.get(vertexShaderHash),
+                    this.shaders.get(fragmentShaderHash)
+                )
+            );
+        }
+    }
+
     getShaderProgram(vertexShaderHash, fragmentShaderHash) {
         // just use a long string for this (the javascript engine should be fast enough with comparing this)
         const hash = String(vertexShaderHash) + "," + String(fragmentShaderHash);
@@ -97,12 +121,12 @@ class ShaderCache {
             return program;
         } // link this shader program type!
         else {
-            let linkedProg = this.gl.linkProgram(
-                this.shaders.get(vertexShaderHash),
-                this.shaders.get(fragmentShaderHash)
-            );
+            this.startProgram(vertexShaderHash, fragmentShaderHash);
+            const linkedProg = this.startedPrograms.get(hash);
             if (linkedProg) {
+                this.gl.checkProgram(linkedProg);
                 let program = new gltfShader(linkedProg, hash, this.gl);
+                this.startedPrograms.delete(hash);
                 this.programs.set(hash, program);
                 return program;
             }

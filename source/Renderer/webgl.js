@@ -35,6 +35,7 @@ class gltfWebGl {
         this.textureBindings = undefined;
         this.samplerUniforms = undefined;
         this.activeUnit = undefined;
+        this.shaderIdentifiers = new WeakMap(); // WebGLShader -> name, for error messages
     }
 
     /**
@@ -389,7 +390,11 @@ class gltfWebGl {
         return true;
     }
 
-    enableAttribute(gltf, attributeLocation, gltfAccessor) {
+    /**
+     * @param {boolean} [isInteger] For an integer attribute of the shader. Integers read as floats
+     *   work too, but Direct3D then compiles the vertex shader again at its first draw (~200 ms).
+     */
+    enableAttribute(gltf, attributeLocation, gltfAccessor, isInteger = false) {
         if (attributeLocation === null) {
             console.warn("Tried to access unknown attribute");
             return false;
@@ -413,26 +418,50 @@ class gltfWebGl {
             this.context.bindBuffer(GL.ARRAY_BUFFER, gltfAccessor.glBuffer);
         }
 
-        this.context.vertexAttribPointer(
-            attributeLocation,
-            gltfAccessor.getComponentCount(gltfAccessor.type),
-            gltfAccessor.componentType,
-            gltfAccessor.normalized,
-            gltfAccessor.byteStride(gltf),
-            0
-        );
+        const components = gltfAccessor.getComponentCount(gltfAccessor.type);
+        const stride = gltfAccessor.byteStride(gltf);
+        if (isInteger) {
+            this.context.vertexAttribIPointer(
+                attributeLocation,
+                components,
+                gltfAccessor.componentType,
+                stride,
+                0
+            );
+        } else {
+            this.context.vertexAttribPointer(
+                attributeLocation,
+                components,
+                gltfAccessor.componentType,
+                gltfAccessor.normalized,
+                stride,
+                0
+            );
+        }
         this.context.enableVertexAttribArray(attributeLocation);
 
         return true;
     }
 
+    /**
+     * Compiles without waiting for the result: browsers compile shaders in parallel until their
+     * status is read. checkProgram reports errors.
+     */
     compileShader(shaderIdentifier, isVert, shaderSource) {
         const shader = this.context.createShader(isVert ? GL.VERTEX_SHADER : GL.FRAGMENT_SHADER);
         this.context.shaderSource(shader, shaderSource);
         this.context.compileShader(shader);
+        this.shaderIdentifiers.set(shader, shaderIdentifier);
+        return shader;
+    }
+
+    /** Throws the errors of a shader that doesn't compile. */
+    checkShader(shader) {
         const compiled = this.context.getShaderParameter(shader, GL.COMPILE_STATUS);
 
         if (!compiled) {
+            const shaderIdentifier = this.shaderIdentifiers.get(shader);
+            const shaderSource = this.context.getShaderSource(shader);
             // output surrounding source code
             let info = "";
             const messages = this.context.getShaderInfoLog(shader).split("\n");
@@ -461,22 +490,26 @@ class gltfWebGl {
 
             throw new Error("Could not compile WebGL program '" + shaderIdentifier + "': " + info);
         }
-
-        return shader;
     }
 
+    /** Links without waiting for the result, see compileShader. */
     linkProgram(vertex, fragment) {
         let program = this.context.createProgram();
         this.context.attachShader(program, vertex);
         this.context.attachShader(program, fragment);
         this.context.linkProgram(program);
+        return program;
+    }
 
+    /** Waits until the program is linked, and throws the errors if it or its shaders have any. */
+    checkProgram(program) {
         if (!this.context.getProgramParameter(program, GL.LINK_STATUS)) {
-            var info = this.context.getProgramInfoLog(program);
+            for (const shader of this.context.getAttachedShaders(program)) {
+                this.checkShader(shader);
+            }
+            const info = this.context.getProgramInfoLog(program);
             throw new Error("Could not link WebGL program. \n\n" + info);
         }
-
-        return program;
     }
 
     //https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/Constants

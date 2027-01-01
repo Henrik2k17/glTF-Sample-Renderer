@@ -7,11 +7,11 @@ uniform float u_morphWeights[WEIGHT_COUNT];
 #endif
 
 #ifdef HAS_JOINTS_0_VEC4
-in vec4 a_joints_0;
+in uvec4 a_joints_0;
 #endif
 
 #ifdef HAS_JOINTS_1_VEC4
-in vec4 a_joints_1;
+in uvec4 a_joints_1;
 #endif
 
 #ifdef HAS_WEIGHTS_0_VEC4

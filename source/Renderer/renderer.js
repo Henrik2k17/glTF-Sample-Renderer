@@ -943,6 +943,7 @@ class gltfRenderer {
                 primitive.material !== undefined && !this.isHiddenPrimitive(state, primitive)
         );
         this.drawables = drawables;
+        this.programsStartedFor = undefined;
 
         // opaque drawables don't need sorting
         this.opaqueDrawables = drawables.filter(
@@ -1126,6 +1127,8 @@ class gltfRenderer {
             this.scatterDrawables.length > 0 &&
             state.renderingParameters.enabledExtensions.KHR_materials_volume_scatter &&
             state.renderingParameters.enabledExtensions.KHR_materials_volume;
+
+        this.startPrograms(state, instanceWorldTransforms, scatterEnabled);
 
         if (scatterEnabled) {
             this.webGl.context.bindFramebuffer(
@@ -2001,12 +2004,55 @@ class gltfRenderer {
     }
 
     /**
+     * Starts to build the programs of all draws of a frame that don't exist yet, so that the
+     * browser builds them in parallel: a model can need 80, each taking ~100 ms. Also those
+     * outside the view, which would stop the picture when they come into view.
+     */
+    startPrograms(state, instanceWorldTransforms, scatterEnabled)
+    {
+        if (this.programsStartedFor === this.frameDefines.frag.hash)
+        {
+            return; // same drawables and parameters as in the last frame
+        }
+        this.programsStartedFor = this.frameDefines.frag.hash;
+
+        const start = (pass, { primitive, node }, instanced = false) => {
+            if (!primitive.skip)
+            {
+                this.selectProgram(state, pass, primitive, this.getDrawnMaterial(state, primitive), node, instanced, true);
+            }
+        };
+        const mainPass = { linearOutput: true };
+        const passes = this.transmissionDrawables.length > 0 ? [mainPass, { linearOutput: true, transmission: true }] : [mainPass];
+        const splats = state.renderingParameters.enabledExtensions.KHR_gaussian_splatting;
+        for (const pass of passes)
+        {
+            Object.values(this.opaqueDrawables).forEach((instance, index) =>
+                start(pass, instance[0], instanceWorldTransforms[index] !== undefined)
+            );
+            for (const drawable of this.transparentDrawables)
+            {
+                if (!splats || drawable.primitive.extensions?.KHR_gaussian_splatting === undefined)
+                {
+                    start(pass, drawable);
+                }
+            }
+        }
+        this.transmissionDrawables.forEach((drawable) => start(mainPass, drawable));
+        if (scatterEnabled)
+        {
+            this.scatterDrawables.forEach((drawable) => start({ linearOutput: true, scatter: true }, drawable));
+        }
+    }
+
+    /**
      * The program for a draw. The define lists are assembled from parts with cached hashes
      * (per primitive, per material and frame, per frame), and programs are looked up by the
      * combined hash, which equals ShaderCache.selectShader's hash of the full lists. Building
      * and hashing ~100 define strings for every draw took ~30 ms per frame on MSFS packages.
+     * With startOnly the program is only started (see startPrograms) and not returned.
      */
-    selectProgram(state, renderpassConfiguration, primitive, material, node, instanced)
+    selectProgram(state, renderpassConfiguration, primitive, material, node, instanced, startOnly = false)
     {
         const params = state.renderingParameters;
         const frame = this.frameDefines;
@@ -2092,7 +2138,16 @@ class gltfRenderer {
             }
             const fragmentHash = this.shaderCache.selectShader(fragmentShader, fragDefines);
             const vertexHash = this.shaderCache.selectShader(vertexShader, flatten(vertexParts));
-            return fragmentHash && vertexHash ? this.shaderCache.getShaderProgram(fragmentHash, vertexHash) : undefined;
+            if (!fragmentHash || !vertexHash)
+            {
+                return undefined;
+            }
+            if (startOnly)
+            {
+                this.shaderCache.startProgram(fragmentHash, vertexHash);
+                return undefined;
+            }
+            return this.shaderCache.getShaderProgram(fragmentHash, vertexHash);
         }
 
         const shaderNameHash = (name) => {
@@ -2121,13 +2176,19 @@ class gltfRenderer {
             programs = new Map();
             this.programsByHash.set(vertexHash, programs);
         }
-        let program = programs.get(fragmentHash);
-        if (program === undefined)
+        let program = programs.get(fragmentHash); // null: started
+        if (program === undefined || (program === null && !startOnly))
         {
             const compiledFragmentHash = this.shaderCache.selectShader(fragmentShader, flatten(fragmentParts));
             const compiledVertexHash = this.shaderCache.selectShader(vertexShader, flatten(vertexParts));
             if (!compiledFragmentHash || !compiledVertexHash)
             {
+                return undefined;
+            }
+            if (startOnly)
+            {
+                this.shaderCache.startProgram(compiledFragmentHash, compiledVertexHash);
+                programs.set(fragmentHash, null);
                 return undefined;
             }
             program = this.shaderCache.getShaderProgram(compiledFragmentHash, compiledVertexHash);
@@ -2180,7 +2241,7 @@ class gltfRenderer {
             {
                 continue; // only skip this attribute
             }
-            if (!this.webGl.enableAttribute(state.gltf, location, gltfAccessor))
+            if (!this.webGl.enableAttribute(state.gltf, location, gltfAccessor, attribute.attribute.startsWith("JOINTS")))
             {
                 return fail(); // skip this primitive
             }
@@ -2204,11 +2265,9 @@ class gltfRenderer {
         this.vertexArrayOwners = [];
     }
 
-    drawPrimitive(state, renderpassConfiguration, primitive, node, viewProjectionMatrix, sampledTextures, instanceOffset = undefined)
+    /** The material of the primitive, or the one of the chosen KHR_materials_variants variant. */
+    getDrawnMaterial(state, primitive)
     {
-        if (primitive.skip) return;
-
-        let material;
         if(primitive.mappings !== undefined && state.variant != "default" && state.gltf.extensions?.KHR_materials_variants.variants !== undefined)
         {
             const names = state.gltf.extensions.KHR_materials_variants.variants.map(obj => obj.name);
@@ -2220,12 +2279,16 @@ class gltfRenderer {
                     materialIdx = element.material;
                 }
             });
-            material = state.gltf.materials[materialIdx];
+            return state.gltf.materials[materialIdx];
         }
-        else
-        {
-            material = state.gltf.materials[primitive.material];
-        }
+        return state.gltf.materials[primitive.material];
+    }
+
+    drawPrimitive(state, renderpassConfiguration, primitive, node, viewProjectionMatrix, sampledTextures, instanceOffset = undefined)
+    {
+        if (primitive.skip) return;
+
+        const material = this.getDrawnMaterial(state, primitive);
 
         //select shader permutation, compile and link program.
         const shader = this.selectProgram(state, renderpassConfiguration, primitive, material, node, instanceOffset !== undefined);
